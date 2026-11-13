@@ -747,3 +747,19 @@ test('conferir (ML, extensão): pedido que não volta é cortado no prazo do ver
 test('verificador: nenhum teste acessou a rede (CA6)', () => {
   assert.equal(acessosRede, 0);
 });
+
+test('conferir (ML, extensão): endereço recusado chama links.recusarProduto() (só anota o motivo) e nunca requestProduto', async () => {
+  let recusas = 0;
+  const links = { ...linksFalso(proibido('requestProduto')), recusarProduto: () => { recusas++; } };
+  const v = createVerificador({ db: novoDb(), ml: { conferirProduto: proibido('ml.conferirProduto') }, links, agora: () => T0 });
+  for (const url of ['https://meli.la/abc123', 'https://www.mercadolivre.com.br/carrinho', null]) {
+    const r = await v.conferir(ofertaMl({ url }), { lidoEm: null });
+    assert.equal(r.texto, 'Descartada: não deu para conferir o preço (a loja não respondeu)', String(url));
+  }
+  assert.equal(recusas, 3);
+  assert.equal(links.chamadas.length, 0);
+  // um links sem o método (versão antiga ou falso dos testes) não quebra a conferência
+  const semMetodo = linksFalso(proibido('requestProduto'));
+  const v2 = createVerificador({ db: novoDb(), ml: { conferirProduto: proibido('ml.conferirProduto') }, links: semMetodo, agora: () => T0 });
+  assert.equal((await v2.conferir(ofertaMl({ url: 'https://meli.la/abc123' }), { lidoEm: null })).acao, 'descartar');
+});

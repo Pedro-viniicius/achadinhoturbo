@@ -175,6 +175,24 @@ function paginaConexoes({ rolarPara } = {}) {
   outrasLojas();
 }
 
+/**
+ * A frase da linha da extensão (#ml-estado), pura. `e` = S.st.extensao; `direto` = modo Link direto (sem extensão).
+ * A conferência de preço e estoque do ML (Ajustes → Conferir antes de cada envio) passa pela mesma extensão: o motivo
+ * (o texto da extensão, ou uma frase do próprio programa: prazo, endereço recusado) só aparece aqui, porque o Histórico
+ * mostra a causa fixa ("a loja não respondeu"). A leitura que deu
+ * certo vale para qualquer página lida no formato certo, mesmo sem preço; por isso "leitura de produto", não "conferência".
+ */
+function textoEstadoML(e, direto) {
+  if (direto) return 'Modo direto ligado em Ajustes: os links saem sem etiqueta e não geram comissão.';
+  const erro = e.lastError ? ` Último erro: ${e.lastError}.` : '';
+  const produto = e.produtoLastError
+    ? ` A última conferência de preço e estoque (${dataHora(e.produtoLastErrorAt)}) não deu certo. Motivo: ${e.produtoLastError}.`
+    : e.produtoLastOkAt ? ` Última leitura de produto pela extensão em ${dataHora(e.produtoLastOkAt)}.` : '';
+  return e.online
+    ? `Extensão conectada. ${e.lastOkAt ? `Último link gerado em ${dataHora(e.lastOkAt)}.` : 'Nenhum link gerado ainda.'}${erro}${produto}`
+    : `Extensão desconectada.${erro || ' Abra o Chrome com a extensão instalada e logado na Central de Afiliados.'}${produto}`;
+}
+
 /** Selo do cartão e linha de estado da extensão. Também chamada por atualizarEstado (app.js) a cada 3 s nesta página. */
 function pintarEstadoML() {
   const cx = $('#cx-shopee'); // a linha da extensão e o selo da Shopee acompanham a extensão, como o cartão do Mercado Livre
@@ -185,10 +203,7 @@ function pintarEstadoML() {
   const ok = S.tags.length > 0 && e.online && !direto;
   selo.className = 'estado-pill ' + (ok ? 'conectado' : 'falta');
   selo.textContent = ok ? TEXTOS_CONEXOES.conectado : TEXTOS_CONEXOES.falta;
-  const erro = e.lastError ? ` Último erro: ${e.lastError}.` : '';
-  const texto = direto ? 'Modo direto ligado em Ajustes: os links saem sem etiqueta e não geram comissão.'
-    : e.online ? `Extensão conectada. ${e.lastOkAt ? `Último link gerado em ${dataHora(e.lastOkAt)}.` : 'Nenhum link gerado ainda.'}${erro}`
-      : `Extensão desconectada.${erro || ' Abra o Chrome com a extensão instalada e logado na Central de Afiliados.'}`;
+  const texto = textoEstadoML(e, direto);
   linha.classList.toggle('aviso', direto || !e.online);
   if (linha.textContent !== texto) linha.textContent = texto;
 }

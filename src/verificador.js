@@ -253,7 +253,9 @@ export function createVerificador({ db, ml = mlPadrao, amazon = null, shopee = n
   /** Leitura do ML pela extensão. → { price, disponivel, varias? } | { causa }. */
   async function lerMlPelaExtensao(oferta) {
     const url = urlProdutoML(oferta.url, { item: itemDaOferta(oferta) });
-    if (!url) return { causa: 'loja_fora' };
+    // endereço que não é de anúncio nem de catálogo nunca vai ao links.requestProduto (D8, S1): só o motivo é anotado
+    // em links.status(), para a linha de Conexões; a causa continua 'loja_fora'
+    if (!url) { links.recusarProduto?.(); return { causa: 'loja_fora' }; }
     const r = await links.requestProduto({ url });
     if (!r || typeof r !== 'object') return { causa: 'loja_fora' };
     if (Object.hasOwn(r, 'falha')) {

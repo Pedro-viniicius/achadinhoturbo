@@ -83,7 +83,8 @@ function lerRecursos(v) {
  * PAUSAS_VERIFICACAO_MIN (injetado nos testes). db (opcional): guarda a pausa e a janela do teto de produtos em
  * `settings`, para valerem depois de um reinício; sem ele, só em memória.
  * status(): lastOkAt/lastError são do link do ML; shopeeLastOkAt/shopeeLastError, do link da Shopee (R4). O pedido
- * de produto (`produto_ml`) não mexe em nenhum deles.
+ * de produto (`produto_ml`) não mexe em nenhum deles: o resultado dele vai para produtoLastOkAt (última leitura no
+ * formato certo), produtoLastError e produtoLastErrorAt (último erro, com a hora), só em memória.
  */
 export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HORA, agora = Date.now, db = null }) {
   const jobs = new Map();   // id -> { resolve, reject, timer, type, subId, url }
@@ -91,6 +92,18 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
   const waiters = [];       // extensão esperando pedido (long-poll): { res, t, recursos }
   let seq = 0; let lastPollAt = 0; let lastOkAt = 0; let lastError = ''; let lastOffersAt = 0;
   let shopeeLastOkAt = 0; let shopeeLastError = '';
+  // leitura de produto do ML (produto_ml): a última que deu certo e o último erro, com a hora; o Histórico só tem a
+  // causa fixa ("a loja não respondeu"), e o texto que a extensão manda só aparece aqui (cartão Mercado Livre)
+  let produtoLastOkAt = 0; let produtoLastError = ''; let produtoLastErrorAt = 0;
+  // corta antes de limpar (texto de 5 MB não trava o serviço); tira controle (C0, C1), formatação (bidi, ZWSP) e espaços;
+  // nunca termina num par substituto partido
+  const erroProduto = (t) => {
+    if (typeof t !== 'string') return 'a extensão não conseguiu ler o produto';
+    let s = erroCurto(t.slice(0, 1000).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim());
+    if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
+    return s || 'a extensão não conseguiu ler o produto';
+  };
+  const falhaProduto = (texto) => { produtoLastError = erroProduto(texto); produtoLastErrorAt = Date.now(); };
   const tetoShopee = Number.isInteger(limiteShopeeHora) && limiteShopeeHora > 0 ? limiteShopeeHora : LIMITE_SHOPEE_HORA;
   const pedidosShopee = []; // instantes dos pedidos link_shopee entregues à fila na última hora
   let recursos = new Set(); // o que a extensão anunciou no último poll (x-recursos)
@@ -109,7 +122,10 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
     const e = jobs.get(job.id); if (e) e.entregueEm = Date.now();
     return job;
   };
-  const status = () => ({ online: online(), lastPollAt, lastOkAt, lastOffersAt, lastError, shopeeLastOkAt, shopeeLastError, pending: queue.length });
+  const status = () => ({
+    online: online(), lastPollAt, lastOkAt, lastOffersAt, lastError, shopeeLastOkAt, shopeeLastError, pending: queue.length,
+    produtoLastOkAt, produtoLastError, produtoLastErrorAt,
+  });
 
   /**
    * Quantos pedidos link_shopee ainda cabem na janela de 1 h (0 = o próximo é recusado com LIMITE_SHOPEE_ATINGIDO).
@@ -200,6 +216,10 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
     return pedidosProduto.length;
   }
 
+  const PRODUTO_RECUSADO = 'o endereço da oferta não é de um anúncio ou catálogo do Mercado Livre';
+  /** Só anota em status() que a oferta não tinha endereço de produto (o verificador recusa antes de pedir). */
+  function recusarProduto() { falhaProduto(PRODUTO_RECUSADO); }
+
   /**
    * Preço e estoque de agora de um produto do ML, lidos pela extensão com a sessão do navegador (verificador, D4).
    * Aceita `{ url, timeoutMs }` ou só a URL; a URL passa por ml.urlProdutoML (só anúncio ou catálogo; o pedido leva a
@@ -217,7 +237,7 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
     const { url, timeoutMs } = typeof arg === 'string' ? { url: arg } : (arg ?? {});
     const prazo = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : PRAZO_PRODUTO_MS;
     const alvo = urlProdutoML(url);
-    if (!alvo) return { falha: 'erro' };
+    if (!alvo) { recusarProduto(); return { falha: 'erro' }; }
     if (agora() < pausa.ate) return { falha: 'verificacao' };
     if (!online()) return { falha: 'desconectada' };
     // a extensão nova pode estar esperando enquanto outra (antiga) fez o último poll (achado Q1)
@@ -228,7 +248,9 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
     try {
       return await ask({ type: 'produto_ml', url: alvo }, prazo);
     } catch (e) {
-      return { falha: e?.tempo === true ? 'tempo' : 'erro' };
+      const tempo = e?.tempo === true;
+      falhaProduto(tempo ? 'a extensão não respondeu a tempo' : 'a extensão não atendeu o pedido');
+      return { falha: tempo ? 'tempo' : 'erro' };
     }
   }
 
@@ -275,12 +297,14 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
    * Resposta a um pedido produto_ml (D4): `data` passa por ml.lerProdutoDaExtensao com a URL do pedido (que escolhe a
    * variante). `{ bloqueado }` liga a pausa (ligarPausa) e tira da fila os produto_ml que ainda esperam (D7); uma
    * leitura válida volta a pausa ao primeiro degrau. Sempre resolve; lastOkAt/lastError ficam como estão (o selo de
-   * Conexões é dos links).
+   * Conexões é dos links): o resultado vai para produtoLastOkAt/produtoLastError, com o `error` da extensão (texto
+   * livre, cortado e sem caracteres de controle) ou uma frase fixa.
    */
-  function respostaProduto(e, { ok, data }) {
+  function respostaProduto(e, { ok, data, error }) {
     let r = null;
     try { r = ok ? lerProdutoDaExtensao(data, { url: e.url }) : null; } catch { r = null; }
     if (r?.bloqueado === true) {
+      falhaProduto('o Mercado Livre pediu verificação no navegador');
       ligarPausa();
       e.resolve({ falha: 'verificacao' });
       for (let i = queue.length - 1; i >= 0; i--) {
@@ -290,8 +314,12 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
       }
     } else if (r) {
       if (pausa.nivel !== 0) { pausa.nivel = 0; gravar(db, CHAVE_PAUSA, pausa); }
+      produtoLastOkAt = Date.now(); produtoLastError = ''; produtoLastErrorAt = 0;
       e.resolve({ price: r.price, disponivel: r.disponivel, ...(r.varias === true ? { varias: true } : {}) });
-    } else e.resolve({ falha: 'erro' });
+    } else {
+      falhaProduto(!ok ? error : 'a extensão respondeu num formato inesperado');
+      e.resolve({ falha: 'erro' });
+    }
     return true;
   }
 
@@ -312,7 +340,7 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
     lastPollAt = Date.now(); // a extensão acabou de falar com o painel
     const e = jobs.get(id); if (!e) return false;
     clearTimeout(e.timer); jobs.delete(id);
-    if (e.type === 'produto_ml') return respostaProduto(e, { ok, data });
+    if (e.type === 'produto_ml') return respostaProduto(e, { ok, data, error });
     if (e.type === 'link_shopee') return respostaShopee(e, { ok, link, longo, error, sub_id_aplicado });
     if (!ok) { lastError = erroCurto(error || 'a extensão não conseguiu'); e.reject(new Error(lastError)); return true; }
     if (e.type === 'ofertas') {
@@ -328,7 +356,7 @@ export function createLinkService({ getMode, limiteShopeeHora = LIMITE_SHOPEE_HO
   }
 
   // modo(): o modo em que requestLink vai gerar o link agora (quem precisa saber se a extensão é necessária pergunta aqui)
-  return { requestLink, requestLinkShopee, requestOffers, requestProduto, poll, submit, status, vagasShopee, modo: () => getMode() };
+  return { requestLink, requestLinkShopee, requestOffers, requestProduto, recusarProduto, poll, submit, status, vagasShopee, modo: () => getMode() };
 }
 
 /** Grava `valor` (JSON) em `settings`; sem `db`, nada. Uma falha do banco não derruba o pedido (só vai ao console, sem o valor). */

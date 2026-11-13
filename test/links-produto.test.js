@@ -200,6 +200,8 @@ test('produto: sem resposta em 18 s → tempo, e o pedido sai da fila (a respost
   t.mock.timers.tick(1);
   assert.deepEqual(await r, { falha: 'tempo' });
   assert.equal(links.status().pending, 0, 'o pedido saiu da fila');
+  assert.equal(links.status().produtoLastError, 'a extensão não respondeu a tempo');
+  assert.ok(links.status().produtoLastErrorAt > 0);
   // entregue e sem resposta: também tempo; a resposta depois do prazo não vale
   const r2 = links.requestProduto({ url: URL_ANUNCIO, timeoutMs: 5000 });
   const job = await links.poll(0, RECURSO);
@@ -527,4 +529,84 @@ test('HTTP: poll sem x-recursos (extensão 1.4.2) ou com cabeçalho de 500 carac
     await pedir(s.port, 'POST', '/api/ext/result', { id: json.job.id, ok: true, link: 'https://meli.la/AbcDef1' }, { 'x-token': TOKEN_TESTE });
     assert.equal(await lk, 'https://meli.la/AbcDef1');
   }
+});
+
+test('produto: status() guarda a última leitura certa e o último erro (texto da extensão cortado e limpo, ou frase fixa)', async () => {
+  const links = await comExtensaoNova();
+  assert.deepEqual([links.status().produtoLastOkAt, links.status().produtoLastError, links.status().produtoLastErrorAt], [0, '', 0]);
+
+  // ok:false com o texto da extensão: vai para o status, cortado em 300 e sem caracteres de controle
+  let r = links.requestProduto({ url: URL_ANUNCIO });
+  await atender(links, { ok: false, error: 'a página do produto\nrespondeu HTTP 500\x07\u202e\u0085\u200b ' + 'x'.repeat(400) });
+  assert.deepEqual(await r, { falha: 'erro' });
+  let s = links.status();
+  assert.ok(s.produtoLastError.startsWith('a página do produto respondeu HTTP 500 x'), s.produtoLastError);
+  assert.equal(s.produtoLastError.length, 300);
+  assert.ok(!/[\p{Cc}\p{Cf}]/u.test(s.produtoLastError), 'sem caracteres de controle nem de formatação (bidi, ZWSP)');
+  assert.ok(s.produtoLastErrorAt > 0); assert.equal(s.produtoLastOkAt, 0);
+  const erroAt = s.produtoLastErrorAt;
+
+  // ok:false sem texto (ou só caracteres de controle) → frase fixa
+  for (const resposta of [{ ok: false }, { ok: false, error: '\n\t' }, { ok: false, error: { x: 1 } }]) {
+    r = links.requestProduto({ url: URL_ANUNCIO });
+    await atender(links, resposta);
+    await r;
+    assert.equal(links.status().produtoLastError, 'a extensão não conseguiu ler o produto', JSON.stringify(resposta));
+  }
+
+  // ok:true com dados fora do contrato → frase fixa
+  r = links.requestProduto({ url: URL_ANUNCIO });
+  await atender(links, { ok: true, data: { estado: 'outro' } });
+  await r;
+  assert.equal(links.status().produtoLastError, 'a extensão respondeu num formato inesperado');
+
+  // verificação → frase fixa (e a pausa liga, como antes)
+  r = links.requestProduto({ url: URL_ANUNCIO });
+  await atender(links, { ok: true, data: { estado: 'verificacao' } });
+  assert.deepEqual(await r, { falha: 'verificacao' });
+  assert.equal(links.status().produtoLastError, 'o Mercado Livre pediu verificação no navegador');
+  assert.ok(links.status().produtoLastErrorAt >= erroAt);
+
+  // o erro do link e da Shopee não mudam com nada disso
+  assert.deepEqual([links.status().lastError, links.status().lastOkAt, links.status().shopeeLastError], ['', 0, '']);
+});
+
+test('produto: uma leitura certa grava produtoLastOkAt e apaga o último erro', async () => {
+  const links = await comExtensaoNova();
+  let r = links.requestProduto({ url: URL_ANUNCIO });
+  await atender(links, { ok: false, error: 'a Central caiu' });
+  await r;
+  assert.equal(links.status().produtoLastError, 'a Central caiu');
+  r = links.requestProduto({ url: URL_ANUNCIO });
+  await atender(links, { ok: true, data: LIDO });
+  assert.ok((await r).price > 0);
+  const s = links.status();
+  assert.ok(s.produtoLastOkAt > 0);
+  assert.deepEqual([s.produtoLastError, s.produtoLastErrorAt], ['', 0]);
+});
+
+test('produto: endereço que não é de anúncio nem de catálogo → erro sem pedido, e o motivo fica em status()', async () => {
+  const links = await comExtensaoNova();
+  for (const url of [null, 'https://www.mercadolivre.com.br/social/loja', 'https://meli.la/AbcDef1']) {
+    assert.deepEqual(await links.requestProduto({ url }), { falha: 'erro' }, String(url));
+    assert.equal(links.status().produtoLastError, 'o endereço da oferta não é de um anúncio ou catálogo do Mercado Livre');
+    assert.ok(links.status().produtoLastErrorAt > 0);
+  }
+  assert.equal(links.status().pending, 0, 'nada foi à fila');
+  // o verificador recusa antes de pedir (D8, S1) e só anota o motivo por recusarProduto()
+  const outro = await comExtensaoNova();
+  outro.recusarProduto();
+  assert.equal(outro.status().produtoLastError, 'o endereço da oferta não é de um anúncio ou catálogo do Mercado Livre');
+  assert.ok(outro.status().produtoLastErrorAt > 0); assert.equal(outro.status().pending, 0);
+});
+
+test('produto: um erro de 5 MB da extensão não trava o serviço e o texto que fica tem no máximo 300 caracteres', async () => {
+  const links = await comExtensaoNova();
+  const r = links.requestProduto({ url: URL_ANUNCIO });
+  const t0 = performance.now();
+  await atender(links, { ok: false, error: ' a'.repeat(2_500_000) + '\ud83d' });
+  await r;
+  assert.ok(performance.now() - t0 < 1000, 'o saneador corta antes de limpar (5 MB inteiros levariam bem mais)');
+  assert.ok(links.status().produtoLastError.length <= 300);
+  assert.ok(!/[\ud800-\udbff]$/.test(links.status().produtoLastError), 'não termina em par substituto partido');
 });
