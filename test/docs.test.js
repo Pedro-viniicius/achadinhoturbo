@@ -11,6 +11,8 @@ import { MOTIVOS } from '../src/catalogo-itens.js';
 import { MOTIVOS_VERIFICADOR, CAUSAS, RESERVA_AMAZON_H } from '../src/verificador.js';
 import { VERSAO_EXTENSAO } from '../src/links.js';
 import { QUEDA_REVISAO_PCT } from '../src/catalogo.js';
+import { BLOQUEIO_INATIVO_DIAS, TETO_REMOCOES_24H, RETENCAO_INATIVOS_DIAS } from '../src/anuncios-inativos.js';
+import { textoRecusadaMl, textoRemovida, textoIncerta, textoFalhaRemocao, TEXTO_TETO_REMOCOES, CAUSAS_REMOCAO } from '../src/envios.js';
 import { PLACEHOLDERS } from '../src/template.js';
 import { pastaDeDados } from '../src/config.js';
 import { REMOTO_PADRAO } from '../scripts/backup.js';
@@ -844,6 +846,16 @@ const FATOS = [
   // a queda que manda a oferta do Catálogo para a revisão; o painel guarda uma cópia (public/espelhamento.js) para escrever a faixa
   { nome: 'queda de preço (%) que manda a oferta do Catálogo para a revisão', valor: 50, texto: (v) => new RegExp(`${v}% ou mais abaixo do preço da lista`), codigo: [['src/catalogo.js', /export const QUEDA_REVISAO_PCT = (\d+);/], ['public/espelhamento.js', /const HCAT_QUEDA_LIMITE = (\d+);/]] },
   { nome: 'segundos de pausa da releitura quando o Etiqueta está ocupado', valor: 60, texto: (v) => new RegExp(`Etiqueta ocupado pausa a releitura por ${v} s`), codigo: [['src/verificador.js', /export const PAUSA_ETIQUETA_OCUPADO_S = (\d+);/]], so: 'docs' },
+  // Anúncio pausado ou inativo no Mercado Livre (plano produto-pausado-descarta, T8, CA6/CA7/CA8): os três números de src/anuncios-inativos.js.
+  // O 7 e o 5 têm mais de uma frase (descarte, teto e falha da remoção); o 7 e o 5 da TIPS (public/ajuda.js) são conferidos no teste à parte
+  // "Anúncio pausado", porque o ajuda.js não entra em TEXTO_DOCS.
+  { nome: 'dias que o anúncio recusado pelo Mercado Livre fica fora da escolha de todas as regras', valor: 7, texto: (v) => new RegExp(`(?:fica|continua) ${v} dias fora da escolha de todas as regras`), codigo: [['src/anuncios-inativos.js', /export const BLOQUEIO_INATIVO_DIAS = (\d+);/]] },
+  { nome: 'dias fora da escolha na frase do teto das remoções ("ficam só fora da escolha por N dias")', valor: 7, texto: (v) => new RegExp(`ficam só fora da escolha por ${v} dias`), codigo: [['src/anuncios-inativos.js', /export const BLOQUEIO_INATIVO_DIAS = (\d+);/]] },
+  { nome: 'remoções por 24 h que o programa pede ao Etiqueta (forma "N remoções a cada 24 h")', valor: 5, texto: (v) => new RegExp(`\\b${v} remoções a cada 24 h`), codigo: [['src/anuncios-inativos.js', /export const TETO_REMOCOES_24H = (\d+);/]] },
+  { nome: 'remoções por 24 h que o programa pede ao Etiqueta (forma "já tirei N ofertas")', valor: 5, texto: (v) => new RegExp(`já tirei ${v} ofertas do catálogo`), codigo: [['src/anuncios-inativos.js', /export const TETO_REMOCOES_24H = (\d+);/]] },
+  { nome: 'dias do registro das ofertas removidas por anúncio inativo', valor: 90, texto: (v) => new RegExp(`registro de ${v} dias`), codigo: [['src/anuncios-inativos.js', /export const RETENCAO_INATIVOS_DIAS = (\d+);/]] },
+  // o prazo do pedido de remoção ao Etiqueta (TIMEOUT_REMOCAO, em ms): passado ele, a oferta "pode ter saído" (achado S1)
+  { nome: 'segundos que o programa espera o Etiqueta responder ao pedido de remoção', valor: 5, texto: (v) => new RegExp(`demora mais de ${v} s para responder`), codigo: [['src/catalogo.js', /export const TIMEOUT_REMOCAO = (\d+)000;/]] },
   // prazos da extensão (README, "Extensão do Chrome"): "até 40 s no link do Mercado Livre, 55 s na lista de ofertas e 80 s no link da
   // Shopee (antes dos 45 s, 60 s e 90 s que o painel espera)" e "até 20 s pela aba da Central". Os tetos moram em extension/background.js
   // e os prazos do painel em src/links.js
@@ -1668,8 +1680,9 @@ test('Verificador (rodada 1): as frases de R1, Q2 e S2 e a regra do descarte no 
 });
 
 test('Verificador: a tabela de "motivos" de Referência que fala da conferência cobre MOTIVOS_VERIFICADOR, com o texto do Histórico', () => {
-  // esgotado, preço subiu e não conferido já existiam; indisponível e outro produto vêm da releitura da Amazon pelo Etiqueta
-  assert.deepEqual(Object.keys(MOTIVOS_VERIFICADOR).sort(), ['esgotado', 'indisponivel', 'nao_conferido', 'outro_produto', 'preco_subiu', 'preco_suspeito']);
+  // esgotado, preço subiu e não conferido já existiam; indisponível e outro produto vêm da releitura da Amazon pelo Etiqueta;
+  // recusada_ml é a oferta que a Central de Afiliados recusou porque o anúncio está pausado ou inativo (produto-pausado-descarta)
+  assert.deepEqual(Object.keys(MOTIVOS_VERIFICADOR).sort(), ['esgotado', 'indisponivel', 'nao_conferido', 'outro_produto', 'preco_subiu', 'preco_suspeito', 'recusada_ml']);
   const tabelas = blocosDe('referencia', 'motivos').filter((b) => b.tabela).map((b) => b.tabela);
   // a tabela da conferência é a que traz a linha "Descartada: esgotado na loja" (a seção tem mais tabelas e a ordem pode mudar)
   const doVerificador = tabelas.filter((t) => t.linhas.some((l) => l[0].startsWith(MOTIVOS_VERIFICADOR.esgotado)));
@@ -1782,6 +1795,62 @@ test('Verificador, Rodar sozinho (entrega 1): descartes novos, reserva, pulada, 
   const glossario = CAPS.referencia.secoes.find((x) => x.id === 'glossario').blocos.filter((x) => x.termos).flatMap((x) => x.termos).map(([nome]) => nome);
   for (const palavra of ['Pulada', 'Descartada']) assert.ok(glossario.includes(palavra), `glossário sem o verbete “${palavra}”`);
   assert.match(REF, /Pulada, descartada e separada para revisão/);
+});
+
+// Anúncio pausado ou inativo (plano produto-pausado-descarta, T8, CA6/CA7/CA8): as frases que o Histórico ganhou (descarte, remoção, teto e
+// falha do pedido ao Etiqueta) estão na Referência e no README como o código as escreve, e os números das três constantes estão
+// na tabela FATOS e na TIPS. As frases vêm das funções exportadas por src/envios.js; mudar só um lado derruba o teste.
+test('Anúncio pausado: as frases do Histórico, as causas da remoção e os números (7 dias, 5 remoções, registro de 90 dias) nos Docs, no README e na TIPS', () => {
+  assert.deepEqual([BLOQUEIO_INATIVO_DIAS, TETO_REMOCOES_24H, RETENCAO_INATIVOS_DIAS], [7, 5, 90]);
+  const REF = secaoTxt('referencia', 'motivos');
+  const MLB = 'MLB1234567890';
+  const frases = [
+    ['o descarte da oferta recusada', textoRecusadaMl('anuncio_inativo')],
+    ['a remoção feita no Etiqueta', textoRemovida(MLB)],
+    ['a remoção incerta (o Etiqueta demorou a responder)', textoIncerta(MLB)],
+    ['o teto de remoções por 24 h', TEXTO_TETO_REMOCOES],
+    ['a falha do pedido ao Etiqueta', textoFalhaRemocao('fora_do_ar')],
+  ];
+  for (const [nome, frase] of frases) {
+    assert.ok(REF.includes(limpo(frase)), `Docs (Referência): ${nome}: ${frase}`);
+    assert.ok(README.includes(limpo(frase)), `README: ${nome}: ${frase}`);
+  }
+  // as frases trazem os números lidos das constantes (não digitados): 7 dias no descarte e na falha, 7 dias e 5 ofertas no teto
+  assert.match(textoRecusadaMl('anuncio_inativo'), new RegExp(`Ela fica ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras\\.$`));
+  assert.match(textoFalhaRemocao('fora_do_ar'), new RegExp(`Ela continua ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras\\.$`));
+  assert.match(TEXTO_TETO_REMOCOES, new RegExp(`já tirei ${TETO_REMOCOES_24H} ofertas .* por ${BLOQUEIO_INATIVO_DIAS} dias`));
+  assert.match(textoRemovida(MLB), /^Saiu do catálogo do Etiqueta: MLB1234567890 \(/);
+  assert.match(textoIncerta(MLB), /^Pode ter saído do catálogo do Etiqueta: MLB1234567890 \(o Etiqueta demorou a responder; /);
+  // sem o bloqueio gravado (link sem código MLB…), a frase termina antes do prazo: README e Referência dizem isso (achado R7)
+  const semPrazo = textoRecusadaMl('anuncio_inativo', false);
+  assert.equal(`${semPrazo} Ela fica ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras.`, textoRecusadaMl('anuncio_inativo'));
+  assert.ok(README.includes(`só ${limpo(semPrazo)})`), `README: a frase sem o prazo: ${semPrazo}`);
+  assert.ok(REF.includes('termina em “(o anúncio está pausado ou inativo).”, sem o prazo'), 'Docs (Referência): a frase sem o prazo');
+  // sem o Etiqueta configurado não há aviso (achado R5): a causa saiu da lista e os Docs dizem que não há linha
+  assert.equal(Object.hasOwn(CAUSAS_REMOCAO, 'nao_configurada'), false);
+  assert.ok(!REF.includes('o Etiqueta não está configurado em Conexões') && !README.includes('o Etiqueta não está configurado em Conexões'), 'a causa nao_configurada não aparece nos Docs');
+  assert.match(REF, new RegExp(`Sem o Etiqueta configurado em \\W*Conexões\\W* não há esta linha: nada é pedido e o bloqueio de ${BLOQUEIO_INATIVO_DIAS} dias vale igual`), 'Docs (Referência): sem o Etiqueta, sem linha');
+  assert.match(README, new RegExp(`Sem o Etiqueta configurado em \\W*Conexões\\W*, nada é pedido e não há aviso; o bloqueio de ${BLOQUEIO_INATIVO_DIAS} dias vale igual`), 'README: sem o Etiqueta, sem aviso');
+  // o pedido ao Etiqueta sai em qualquer disparo, não só no Catálogo (achado R1)
+  assert.ok(!REF.includes('só ofertas do Catálogo do Etiqueta') && !README.includes('só ofertas do Catálogo do Etiqueta'), 'a restrição antiga sumiu');
+  for (const [nome, txt] of [['README', README], ['Referência', REF], ['Disparo manual', limpo(strings(CAPS['disparo-manual']).join('\n'))]]) {
+    assert.ok(txt.includes('se o Etiqueta tiver a oferta, ela sai'), `${nome}: o pedido em qualquer disparo`);
+    assert.match(txt, /\/p\/MLB…\)? é bloqueada, mas não é pedida ao Etiqueta/, `${nome}: a página de catálogo não é pedida`);
+  }
+  // a lista de causas do pedido ao Etiqueta: a Referência traz todas, com a redação do código (o README as enumera com o sujeito
+  // "o Etiqueta" omitido, como "recusou o token", então só a Referência é conferida literalmente)
+  for (const [chave, causa] of Object.entries(CAUSAS_REMOCAO)) assert.ok(REF.includes(causa), `Docs (Referência): causa da remoção ${chave}: ${causa}`);
+  // os Docs que falam do anúncio pausado citam o prazo de 7 dias; e o README também
+  for (const cap of ['referencia', 'revisao', 'disparo-manual', 'disparo-automatico']) {
+    assert.match(limpo(strings(CAPS[cap]).join('\n')), new RegExp(`${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras`), `Docs (${cap}): o prazo de ${BLOQUEIO_INATIVO_DIAS} dias`);
+  }
+  assert.match(README, new RegExp(`ela sai ${BLOQUEIO_INATIVO_DIAS} dias da escolha e o Etiqueta é avisado`), 'README: a frase da conferência');
+  // a TIPS (public/ajuda.js) cita o prazo e o teto; o ajuda.js não entra em TEXTO_DOCS, então a conferência é aqui
+  const ajuda = limpo(lerRaiz('public/ajuda.js'));
+  assert.match(ajuda, new RegExp(`é descartado, fica ${BLOQUEIO_INATIVO_DIAS} dias fora de todas as regras e o Etiqueta é avisado para apagá-lo do catálogo \\(no máximo ${TETO_REMOCOES_24H} por 24 h\\)`), 'ajuda.js: a TIPS do anúncio recusado');
+  // o registro de 90 dias fica fora do apagar-dos-grupos: o número é o da constante e só aparece na Referência e no README
+  assert.match(REF, new RegExp(`registro de ${RETENCAO_INATIVOS_DIAS} dias`));
+  assert.match(README, new RegExp(`registro de ${RETENCAO_INATIVOS_DIAS} dias`));
 });
 
 test('Verificador, ML pela extensão: as quatro causas novas, a versão 1.5.0 (que confere o preço) e a 1.6.0 que o painel espera, e o que ainda lê pelo servidor, estão nos Docs, no README e no TIPS', () => {

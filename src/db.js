@@ -111,6 +111,20 @@ CREATE INDEX IF NOT EXISTS idx_cat_lista ON catalogo_itens (rule_id, status, COA
 CREATE TABLE IF NOT EXISTS catalogo_cursores (
   rule_id INTEGER NOT NULL, filtro TEXT NOT NULL, cursor TEXT, pronto INTEGER NOT NULL DEFAULT 0,
   atualizado_em INTEGER, PRIMARY KEY (rule_id, filtro));
+-- Anúncio do ML que a Central recusou por estar pausado ou inativo (src/anuncios-inativos.js, plano produto-pausado-descarta).
+-- chave: MLB<6 a 20 dígitos>; ate: fim do bloqueio na escolha de todas as regras; remocao: resultado do pedido ao Etiqueta
+-- (removido|ausente|falha|teto|incerto; NULL = não pedido; incerto = o prazo acabou com o pedido enviado), removido_em:
+-- hora desse resultado. O teto diário conta as linhas 'removido' e 'incerto' das últimas 24 h. Fica 90 dias depois da
+-- última recusa. Só código e título da oferta: sem dado pessoal.
+CREATE TABLE IF NOT EXISTS anuncios_inativos (
+  chave TEXT PRIMARY KEY,
+  titulo TEXT NOT NULL DEFAULT '',
+  origem TEXT NOT NULL CHECK (origem IN ('regra','fila')),
+  visto_em INTEGER NOT NULL,
+  ate INTEGER NOT NULL,
+  remocao TEXT CHECK (remocao IN ('removido','ausente','falha','teto','incerto')),
+  removido_em INTEGER);
+CREATE INDEX IF NOT EXISTS idx_inativos_remocao ON anuncios_inativos (remocao, removido_em);
 -- Rastreio por grupo (src/rastreio.js). Associação loja × grupo (jid) ou bloco (id em texto) -> código:
 -- etiqueta do ML (nome em tags), ID de rastreamento da Amazon ou Sub_id da Shopee (só bloco). Um código, um alvo.
 CREATE TABLE IF NOT EXISTS rastreio_codigos (id INTEGER PRIMARY KEY,

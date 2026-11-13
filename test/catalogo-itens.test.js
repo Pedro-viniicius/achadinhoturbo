@@ -13,7 +13,7 @@ import http from 'node:http';
 import express from 'express';
 import { openDb, getSetting, MARCA_MIGRACAO_E1, textoMigracaoE1, MARCA_MIGRACAO_E2, textoMigracaoE2 } from '../src/db.js';
 import { createWhatsApp } from '../src/whatsapp.js';
-import { createLinkService } from '../src/links.js';
+import { createLinkService, ErroLinkML } from '../src/links.js';
 import { createEnvios } from '../src/envios.js';
 import { createAmazon } from '../src/amazon.js';
 import { soDono } from '../src/auth.js';
@@ -1112,6 +1112,88 @@ test('CA2.8: "Enviar de novo" de um item enviado que falhou não recebe 409 quan
   assert.deepEqual([s.item(id).status, s.item(id).envio_id], ['enviado', r2.envio_id]);
   assert.equal(reservas(s, regra, 'SHOPEE:111.1'), 1, 'uma reserva só (a do envio novo)');
   assert.equal(s.contar('SELECT COUNT(*) AS n FROM envios'), 2);
+});
+
+// ------------------------------------------- anúncio pausado no Mercado Livre (plano produto-pausado-descarta, T6)
+
+const PAUSADO_ML = () => new ErroLinkML('The article must be active, status: paused', { classe: 'recusa', causa: 'anuncio_inativo', detalhe: 'x' });
+
+test('produto pausado T6/CA4: tratada ignora o descarte recusada_ml (Novidades e outras ordens); os outros descartes seguem barrando', () => {
+  const s = montar();
+  const regra = s.regra({ dedupe_days: 7 });
+  assert.equal(s.itens.registrar(regra, ML(11), 'descartado', [], { descartadoPor: 'recusada_ml' }), true);
+  assert.equal(s.itens.registrar(regra, ML(12), 'descartado', [], { descartadoPor: 'esgotado' }), true);
+  assert.equal(s.itens.registrar(regra, ML(13), 'descartado'), true);
+  for (const modo of ['atualizacao', 'relevancia']) {
+    assert.equal(s.itens.tratada(regra, ML(11), modo), false, `recusada_ml não barra para sempre (${modo}): o bloqueio de 7 dias é de anuncios-inativos`);
+    assert.equal(s.itens.tratada(regra, ML(12), modo), true, `descarte do verificador segue barrando (${modo})`);
+    assert.equal(s.itens.tratada(regra, ML(13), modo), true, `descarte comum segue barrando (${modo})`);
+  }
+  // a recusada que já saiu pela regra antes: o envio vale como sempre (janela; em Novidades, para sempre)
+  s.db.prepare('INSERT INTO sent_offers (rule_id, offer_key, sent_at) VALUES (?,?,?)').run(regra.id, 'MLB11', s.relogio.t - DIA);
+  assert.equal(s.itens.tratada(regra, ML(11), 'relevancia'), true, 'dentro de "dias sem repetir"');
+  assert.equal(s.itens.tratada(regra, ML(11), 'atualizacao'), true);
+  s.relogio.t += 7 * DIA;
+  assert.equal(s.itens.tratada(regra, ML(11), 'relevancia'), false, 'passou da janela');
+  // oferta guardada fora do formato: não se sabe o porquê, o descarte barra como sempre
+  s.db.prepare("UPDATE catalogo_itens SET oferta = 'x' WHERE chave = 'MLB11'").run();
+  assert.equal(s.itens.tratada(regra, ML(11), 'relevancia'), true);
+});
+
+test('produto pausado T6/CA5: "Enviar" do Catálogo recusado pelo ML vai a descartado (recusada_ml), sem reserva; a falha passageira volta à revisão', async () => {
+  const s = montar();
+  const regra = s.regra({ dedupe_days: 7 });
+  const idA = s.revisao(regra, ML(4243), ['falhas_repetidas']);
+  const idB = s.revisao(regra, ML(4244), ['falhas_repetidas']);
+  const antesA = s.item(idA);
+  s.links.requestLink = async (o) => {
+    if (/MLB-?4243\b/.test(o.url)) throw PAUSADO_ML();
+    throw new ErroLinkML('a extensão não respondeu a tempo', { classe: 'passageira', causa: 'central_sem_resposta' });
+  };
+  const rA = await s.itens.enviar(idA, {});
+  const rB = await s.itens.enviar(idB, {});
+  await s.envios.runEnvio(rA.envio_id);
+  await s.envios.runEnvio(rB.envio_id);
+  assert.equal(JSON.parse(s.envio(rA.envio_id).resultado).descartado, 'recusada_ml');
+  assert.equal(JSON.parse(s.envio(rB.envio_id).resultado).descartado, undefined, 'falha passageira não é descarte');
+  assert.deepEqual([reservas(s, regra, 'MLB4243'), reservas(s, regra, 'MLB4244')], [1, 1], 'antes do liberarFalhos');
+
+  s.relogio.t += 1000;
+  assert.equal(s.itens.liberarFalhos(), 2);
+  const a = s.item(idA);
+  assert.deepEqual([a.status, a.decidido_em, a.envio_id, a.motivos, a.oferta.descartado_por], ['descartado', s.relogio.t, rA.envio_id, ['falhas_repetidas'], 'recusada_ml'],
+    'descartado agora, com o envio que mostra o porquê');
+  assert.deepEqual({ ...a.oferta, descartado_por: undefined }, { ...antesA.oferta, descartado_por: undefined }, 'o resto da oferta fica como estava');
+  assert.equal(s.item(idB).status, 'revisao', 'a falha passageira segue o caminho de antes (CA2.8)');
+  assert.deepEqual([reservas(s, regra, 'MLB4243'), reservas(s, regra, 'MLB4244')], [0, 0], 'as duas reservas saíram');
+  assert.equal(s.itens.liberarFalhos(), 0, 'idempotente');
+
+  const l = daLista(s, idA);
+  assert.deepEqual([l.status, l.descartado_por, l.pode_reenviar], ['descartado', 'recusada_ml', false]);
+  assert.equal(s.itens.listar().contadores_24h.descartadas, 1);
+  await recusa(s.itens.enviar(idA, {}), 409, JA_TRATADA);
+  assert.equal(s.itens.tratada(regra, ML(4243), 'relevancia'), false, 'quem barra a escolha é o bloqueio de 7 dias (agendador)');
+  // a recusada: um aviso só, com a frase fixa; a passageira segue com o erro por grupo de antes
+  assert.deepEqual(s.logs().map((x) => [x.level, x.group_name, x.message.startsWith('Descartada:') ? 'descartada' : x.message]), [
+    ['aviso', null, 'descartada'],
+    ['erro', 'Achadinhos', 'Não enviado: link de afiliado não gerado: a extensão não respondeu a tempo'],
+    ['erro', 'Tech', 'Não enviado: link de afiliado não gerado: a extensão não respondeu a tempo'],
+  ]);
+});
+
+test('produto pausado T6: o descarte da recusada e a saída da reserva são uma transação só', async () => {
+  const s = montar();
+  const regra = s.regra();
+  const id = s.revisao(regra, ML(4245), ['falhas_repetidas']);
+  s.links.requestLink = async () => { throw PAUSADO_ML(); };
+  const r = await s.itens.enviar(id, {});
+  await s.envios.runEnvio(r.envio_id);
+  s.db.exec("CREATE TRIGGER falha_item BEFORE UPDATE OF status ON catalogo_itens WHEN NEW.status = 'descartado' BEGIN SELECT RAISE(ABORT, 'falhou'); END");
+  assert.throws(() => s.itens.liberarFalhos(), /falhou/);
+  assert.deepEqual([s.item(id).status, reservas(s, regra, 'MLB4245')], ['enviado', 1], 'nada mudou');
+  s.db.exec('DROP TRIGGER falha_item');
+  assert.equal(s.itens.liberarFalhos(), 1);
+  assert.deepEqual([s.item(id).status, s.item(id).oferta.descartado_por, reservas(s, regra, 'MLB4245')], ['descartado', 'recusada_ml', 0]);
 });
 
 // ------------------------------------------------------------- "Enviar" com o Mercado Livre em espera (etapa 5)

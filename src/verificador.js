@@ -99,6 +99,9 @@ export const MOTIVOS_VERIFICADOR = Object.freeze({
   indisponivel: 'Descartada: indisponível na loja',
   outro_produto: 'Descartada: a página da loja abriu outro produto',
   preco_suspeito: 'Descartada: preço suspeito',
+  // não vem do verificador: a Central recusou gerar o link porque o anúncio está pausado ou inativo (plano
+  // produto-pausado-descarta). Está aqui para a fila descartar a oferta pelo mesmo trilho (OfertaDescartada).
+  recusada_ml: 'Descartada: o Mercado Livre recusou gerar o link',
 });
 
 /** O que o texto do descarte diz entre parênteses (frases fixas), nos motivos que não trazem causa. */

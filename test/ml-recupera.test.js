@@ -55,6 +55,8 @@ const PAUSADO = { ok: false, error: 'The article must be active, status: paused 
 const LIDO = { ok: true, data: { estado: 'lido', ofertas: [{ nome: true, price: 89.9, availability: 'https://schema.org/InStock' }] } };
 const linkOk = (job) => ({ ok: true, link: `https://meli.la/Ok${job.id}x` });
 
+// a frase do CA2 do plano produto-pausado-descarta (a recusa definitiva bloqueia a chave por 7 dias em todas as regras)
+const RECUSADA_ML = 'Descartada: o Mercado Livre recusou gerar o link (o anúncio está pausado ou inativo). Ela fica 7 dias fora da escolha de todas as regras.';
 const PULADA_LINK = 'Pulada: não deu para gerar o link de afiliado (a Central de Afiliados não respondeu).';
 const SEGUNDA = ' É a 2ª vez que falha; na 3ª ela vai para a revisão.';
 
@@ -220,7 +222,7 @@ test('CA2.2: must be active, status: paused descarta com o motivo e não conta p
   assert.deepEqual(s.saiu(), [titulo(2)]);
   assert.deepEqual(itens(s.db, id).map((i) => [i.chave, i.status]), [[mlb(1), 'descartado'], [mlb(2), 'enviado']]);
   assert.equal(s.catalogoItens.listar({ status: 'descartado' }).itens[0].descartado_por, 'recusada_ml', 'a tela diz o porquê');
-  assert.deepEqual(linhaDe(s, id, 1), ['Descartada: o Mercado Livre recusou gerar o link (o anúncio está pausado ou inativo).']);
+  assert.deepEqual(linhaDe(s, id, 1), [RECUSADA_ML]);
   assert.equal(s.logs(id).find((l) => l.offer_title === titulo(1)).level, 'aviso');
   assert.deepEqual([links.central().estado, links.central().falhasSeguidas], ['respondendo', 0], 'a recusa é resposta da Central');
   assert.deepEqual(ext.tipos(), ['link', 'link']);
@@ -243,7 +245,7 @@ test('CA2.2 (fonte antiga): a recusa definitiva descarta e deixa a oferta 6 h fo
   const id = regraLista(s.db, [1, 2], { per: 1 });
   const r = await s.scheduler.runRule(id);
   assert.deepEqual([r.offers, r.descartadas, r.errors], [1, 1, 0]);
-  assert.deepEqual(linhaDe(s, id, 1), ['Descartada: o Mercado Livre recusou gerar o link (o anúncio está pausado ou inativo).']);
+  assert.deepEqual(linhaDe(s, id, 1), [RECUSADA_ML]);
   t.mock.timers.setTime(Date.now() + PAUSA_DESCARTADA_H * HORA - MIN);
   estado.pedidos.length = 0;
   await s.scheduler.runRule(id);

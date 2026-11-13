@@ -19,8 +19,10 @@
 // Envio aprovado que termina (concluido, erro ou cancelado) sem NENHUM grupo ok (R3): a oferta não fica "queimada".
 // liberarFalhos() (o agendador chama depois de cada passada da fila e no começo de cada regra) tira a reserva de
 // `sent_offers` e, na mesma transação, devolve o item à revisão (CA2.8 do plano rodar-sozinho-entrega2: `decidido_em`
-// NULL, `envio_id` mantido); a lista diz `ultimo_envio_falhou` e os erros por grupo. Até ele passar, o item segue
-// 'enviado' com `pode_reenviar: true` e o "Enviar" aceita o item de novo (mesma trava, mesmo 409, mesmas regras de preço).
+// NULL, `envio_id` mantido); a lista diz `ultimo_envio_falhou` e os erros por grupo. O envio que a fila descartou porque
+// o Mercado Livre recusou gerar o link (anúncio pausado; plano produto-pausado-descarta) põe o item em 'descartado'
+// (`recusada_ml`) em vez da revisão; a chave fica bloqueada em todas as regras por src/anuncios-inativos.js.
+// Até ele passar, o item segue 'enviado' com `pode_reenviar: true` e o "Enviar" aceita o item de novo (mesma trava, mesmo 409, mesmas regras de preço).
 // "Enviar" de oferta do ML com o Mercado Livre em espera (links.central().estado 'em_espera', src/links.js) recusa com
 // frase fixa, sem gravar nada: o link sairia da fila só para ser recusado pela espera.
 // Nenhum link comum (CA4): ML só com links em modo extensão/simulação e etiqueta; Amazon só com a tag de Conexões
@@ -114,6 +116,8 @@ export class ErroCatalogoItem extends Error {
 }
 
 const lerJson = (txt, padrao) => { try { return JSON.parse(txt) ?? padrao; } catch { return padrao; } };
+/** Item descartado porque o Mercado Livre recusou gerar o link (anúncio pausado ou inativo; plano produto-pausado-descarta). */
+const recusadaPeloMl = (l) => l?.status === 'descartado' && lerJson(l.oferta, {})?.descartado_por === 'recusada_ml';
 const listaDeTexto = (txt) => { const l = lerJson(txt, []); return Array.isArray(l) ? l.filter((x) => typeof x === 'string') : []; };
 
 /** Chave Turbo → { loja, url, asin?, shopId?, itemId? }, ou null se a chave não fecha. */
@@ -232,12 +236,16 @@ export function createCatalogoItens({ db, wa = null, links = null, amazon = null
    *   "dias sem repetir" = 0): a oferta tratada nunca sai de novo.
    * - Outras ordens: linha 'revisao' ou 'descartado' bloqueia; o envio vale pela janela da regra (`dedupe_days`,
    *   0 = repete), como `wasSent` do agendador.
+   * - O item 'descartado' porque o Mercado Livre recusou gerar o link (`descartado_por: 'recusada_ml'`) não conta como
+   *   linha (plano produto-pausado-descarta, T6): quem o tira da escolha é o bloqueio de 7 dias de
+   *   src/anuncios-inativos.js, em todas as regras; vencido o bloqueio, ele volta a valer (o envio, pela janela de sempre).
    * Candidato sem chave válida conta como tratado (não há o que fazer com ele).
    */
   function tratada(rule, c, modo) {
     const chave = c?.key;
     if (!Number.isInteger(rule?.id) || !lerChave(chave)) return true;
-    const linha = db.prepare('SELECT status FROM catalogo_itens WHERE rule_id = ? AND chave = ?').get(rule.id, chave);
+    const lida = db.prepare('SELECT status, oferta FROM catalogo_itens WHERE rule_id = ? AND chave = ?').get(rule.id, chave);
+    const linha = lida && !recusadaPeloMl(lida) ? lida : null;
     if (modo === ORDEM_NOVIDADES) {
       return !!linha || !!db.prepare('SELECT 1 FROM sent_offers WHERE rule_id = ? AND offer_key = ? LIMIT 1').get(rule.id, chave);
     }
@@ -299,7 +307,8 @@ export function createCatalogoItens({ db, wa = null, links = null, amazon = null
     return !!db.prepare(`SELECT 1 FROM envios v WHERE v.id = ? AND ${SQL_ENVIO_FALHOU}`).get(envioId);
   }
 
-  const SQL_FALHOS = `SELECT i.id, i.rule_id, i.chave, i.envio_id, i.decidido_em FROM catalogo_itens i JOIN envios v ON v.id = i.envio_id
+  const SQL_FALHOS = `SELECT i.id, i.rule_id, i.chave, i.envio_id, i.decidido_em, i.oferta, v.resultado AS envio_resultado
+      FROM catalogo_itens i JOIN envios v ON v.id = i.envio_id
       WHERE i.status = 'enviado' AND i.envio_id IS NOT NULL AND ${SQL_ENVIO_FALHOU}`;
 
   /**
@@ -307,17 +316,25 @@ export function createCatalogoItens({ db, wa = null, links = null, amazon = null
    * "Enviar" gravou: mesma regra, chave e instante) e devolve o item à revisão (`decidido_em` NULL, `envio_id` mantido
    * para a lista mostrar os erros), tudo numa transação só: ou os dois, ou nenhum. A oferta volta a valer no "dias sem
    * repetir" e o Dono decide de novo. Envio já apagado pela retenção: não se sabe, o item fica. Idempotente.
-   * → quantos itens voltaram à revisão.
+   * O envio que a fila descartou porque o Mercado Livre recusou gerar o link (`resultado.descartado: 'recusada_ml'`;
+   * plano produto-pausado-descarta, T6) não volta à revisão: o item vai a 'descartado' com `descartado_por:
+   * 'recusada_ml'` e `decidido_em` agora (`envio_id` mantido), na mesma transação que tira a reserva.
+   * → quantos itens saíram de 'enviado' (de volta à revisão ou descartados).
    */
   function liberarFalhos() {
     if (!db.prepare(`${SQL_FALHOS} LIMIT 1`).get()) return 0; // o caso comum (a cada tick): sem abrir transação
     return transacao(() => {
       const apagar = db.prepare('DELETE FROM sent_offers WHERE rule_id = ? AND offer_key = ? AND sent_at = ?');
       const devolver = db.prepare("UPDATE catalogo_itens SET status = 'revisao', decidido_em = NULL WHERE id = ? AND status = 'enviado' AND envio_id = ?");
+      const descartar = db.prepare("UPDATE catalogo_itens SET status = 'descartado', oferta = ?, decidido_em = ? WHERE id = ? AND status = 'enviado' AND envio_id = ?");
       let n = 0;
       for (const l of db.prepare(SQL_FALHOS).all()) {
         if (l.decidido_em != null) apagar.run(l.rule_id, l.chave, l.decidido_em);
-        n += Number(devolver.run(l.id, l.envio_id).changes);
+        if (lerJson(l.envio_resultado, null)?.descartado === 'recusada_ml') {
+          const o = lerJson(l.oferta, {});
+          const oferta = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+          n += Number(descartar.run(JSON.stringify({ ...oferta, descartado_por: 'recusada_ml' }), agora(), l.id, l.envio_id).changes);
+        } else n += Number(devolver.run(l.id, l.envio_id).changes);
       }
       return n;
     });

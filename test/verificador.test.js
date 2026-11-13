@@ -18,6 +18,7 @@ import { conferirProduto } from '../src/ml.js';
 import { createAmazon, ErroAmazon } from '../src/amazon.js';
 import { createShopee, ErroShopee, URL_API } from '../src/shopee.js';
 import { renderTemplate } from '../src/template.js';
+import { BLOQUEIO_INATIVO_DIAS } from '../src/anuncios-inativos.js';
 
 let acessosRede = 0;
 globalThis.fetch = async () => { acessosRede++; throw new Error('rede proibida no teste'); };
@@ -36,7 +37,9 @@ const ITEM = '6309028319';
 /** Textos que o verificador pode produzir: só frases fixas, CAUSAS e preços em R$. */
 const R = 'R\\$ \\d{1,3}(?:\\.\\d{3})*,\\d{2}';
 const CAUSA = `(?:${Object.values(CAUSAS).map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
-const TEXTO_PERMITIDO = new RegExp(`^(?:Descartada: esgotado na loja|Descartada: preço subiu de ${R} para ${R} \\(\\+\\d+(?:,\\d{1,2})?%, o limite é \\d{1,2}%\\)|Descartada: não deu para conferir o preço \\(${CAUSA}\\)|Descartada: indisponível na loja \\(a página não mostra preço nem estoque\\)|Descartada: a página da loja abriu outro produto \\(o código não confere com a oferta\\)|Descartada: preço suspeito)$`);
+/** Frase do CA2 do plano produto-pausado-descarta: a fila e o agendador descartam com ela (motivo recusada_ml). */
+const FRASE_RECUSADA_ML = `Descartada: o Mercado Livre recusou gerar o link (o anúncio está pausado ou inativo). Ela fica ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras.`;
+const TEXTO_PERMITIDO = new RegExp(`^(?:Descartada: esgotado na loja|Descartada: preço subiu de ${R} para ${R} \\(\\+\\d+(?:,\\d{1,2})?%, o limite é \\d{1,2}%\\)|Descartada: não deu para conferir o preço \\(${CAUSA}\\)|Descartada: indisponível na loja \\(a página não mostra preço nem estoque\\)|Descartada: a página da loja abriu outro produto \\(o código não confere com a oferta\\)|Descartada: preço suspeito|${FRASE_RECUSADA_ML.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})$`);
 const HORA_VISTA = '\\d{2}:\\d{2}(?: de \\d{2}/\\d{2})?';
 const SUFIXO_PERMITIDO = new RegExp(`^ · (?:preço não conferido \\(${CAUSA}\\)|preço atualizado de ${R} para ${R}|preço visto às ${HORA_VISTA}, não conferido agora \\(${CAUSA}\\))$`);
 function textosLimpos(r) {
@@ -77,6 +80,7 @@ test('verificador: constantes e frases fixas do contrato', () => {
     indisponivel: 'Descartada: indisponível na loja',
     outro_produto: 'Descartada: a página da loja abriu outro produto',
     preco_suspeito: 'Descartada: preço suspeito',
+    recusada_ml: 'Descartada: o Mercado Livre recusou gerar o link',
   });
   assert.ok(Object.isFrozen(MOTIVOS_VERIFICADOR) && Object.isFrozen(CAUSAS));
   for (const frase of ['a loja não respondeu', 'a API da Amazon não está ligada', 'a Magalu não deixa ler a página',
@@ -111,6 +115,17 @@ test('verificador: OfertaDescartada leva motivo e texto; motivo desconhecido vir
   assert.deepEqual([e.name, e.motivo, e.texto, e.message], ['OfertaDescartada', 'esgotado', 'Descartada: esgotado na loja', 'Descartada: esgotado na loja']);
   const x = new OfertaDescartada('constructor');
   assert.deepEqual([x.motivo, x.texto], ['nao_conferido', MOTIVOS_VERIFICADOR.nao_conferido]);
+});
+
+test('produto pausado (T3, CA2/CA5): OfertaDescartada aceita recusada_ml com a frase do CA2; sem texto, a frase base', () => {
+  const e = new OfertaDescartada('recusada_ml', FRASE_RECUSADA_ML);
+  assert.deepEqual([e.name, e.motivo, e.texto, e.message], ['OfertaDescartada', 'recusada_ml', FRASE_RECUSADA_ML, FRASE_RECUSADA_ML]);
+  assert.match(e.texto, TEXTO_PERMITIDO, 'a frase do CA2 é das permitidas');
+  assert.ok(e.texto.startsWith(MOTIVOS_VERIFICADOR.recusada_ml), 'a frase do CA2 começa pelo motivo');
+  assert.equal(FRASE_RECUSADA_ML, 'Descartada: o Mercado Livre recusou gerar o link (o anúncio está pausado ou inativo). Ela fica 7 dias fora da escolha de todas as regras.');
+  assert.ok(!/must be active|status:/i.test(e.texto), 'o texto cru da Central não aparece');
+  const so = new OfertaDescartada('recusada_ml');
+  assert.deepEqual([so.motivo, so.texto], ['recusada_ml', 'Descartada: o Mercado Livre recusou gerar o link']);
 });
 
 // ---------------------------------------------------------------------------------------------- decidir

@@ -5,7 +5,8 @@ import * as mlDefault from './ml.js';
 import { imagemPermitida } from './lojas.js';
 import { motivosDeRevisao, precisaEtiqueta, quedaDePreco, QUEDA_REVISAO_PCT } from './catalogo.js';
 import { precoSuspeito } from './catalogo-itens.js';
-import { createEnvios } from './envios.js';
+import { createEnvios, recusaDefinitiva, textoRecusadaMl, linhasDaRemocao, chaveDoAnuncio } from './envios.js';
+import { createAnunciosInativos } from './anuncios-inativos.js';
 import { createAvisos } from './avisos.js';
 import { createEspelho } from './espelho.js';
 import { agrupar, registrar as registrarRastreio } from './rastreio.js';
@@ -133,7 +134,7 @@ function fraseSairam(saidas, want, faltas, fim) {
  * As "já enviadas" do catálogo não entram: ele as tira antes de chegarem aqui.
  */
 function fraseFiltradas(f) {
-  const total = f.filtros + f.parecidas + f.pausa + f.semConferencia + f.mlPausa;
+  const total = f.filtros + f.parecidas + f.pausa + f.semConferencia + f.mlPausa + f.inativos;
   if (!total) return null;
   const pedacos = [];
   if (f.filtros) pedacos.push(`${f.filtros} fora dos filtros da regra`);
@@ -142,6 +143,8 @@ function fraseFiltradas(f) {
   if (f.semConferencia) pedacos.push(`${f.semConferencia} da Amazon que não dá para conferir agora`);
   // ML com a leitura em pausa (rodar-sozinho entrega 2, CA2.13; spec §2b): a causa entre parênteses, sem o tempo
   if (f.mlPausa) pedacos.push(`${f.mlPausa} do Mercado Livre com a leitura em pausa (${CAUSAS[f.mlPausaCausa] ?? CAUSAS.ml_verificacao})`);
+  // anúncio recusado pelo ML há menos de 7 dias (plano produto-pausado-descarta): bloqueado em todas as regras
+  if (f.inativos) pedacos.push(`${f.inativos} com o anúncio pausado no Mercado Livre`);
   return `Antes da escolha, ${total} ${total === 1 ? 'oferta ficou' : 'ofertas ficaram'} de fora: ${pedacos.join(', ')}.`;
 }
 const LOJAS_RESUMO = ['ml', 'amazon', 'shopee'];
@@ -231,6 +234,9 @@ function textoPulados(pulados, { seguinte, saiAgora }, agora) {
  * na mesma fila de envios e acorda o tick; o passo das rotinas roda antes das regras e depois de cada regra.
  * `verificador` (src/verificador.js, createVerificador; plano verificador-preco-estoque D1 e D9): confere preço e
  * estoque de cada oferta da regra logo antes de gerar o link, e vai também à fila de envios. null = nada é conferido.
+ * Anúncio pausado no ML (plano produto-pausado-descarta, ADR-016): `inativos` (src/anuncios-inativos.js) é criado aqui,
+ * com o `catalogo`, e vai à fila de envios. A recusa definitiva da Central bloqueia a chave por 7 dias na escolha de
+ * todas as regras e, depois do laço de envio, pede ao Etiqueta que apague a oferta (tirarDoEtiqueta).
  */
 export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast = false, dir = null, amazon = null, shopee = null, magalu = null, catalogo = null, catalogoItens = null, verificador = null, ritmo = null }) {
   // Proteção do número (plano anti-banimento, ADR-012): todo módulo daqui recebe o `wa` embrulhado, que conta cada
@@ -242,7 +248,10 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
   let timer = null; let primeiro = null; let ticking = false; let recuperacao = null;
   let acordado = false; // um "agora" chegou com o tick em andamento: ele passa nos envios de novo antes de terminar
   // O "agora" não envia por conta própria: grava pendente e acorda o tick, que manda um envio de cada vez (S14)
-  const envios = createEnvios({ db, wa, links, ml, fast, dir, acordar, amazon, shopee, magalu, verificador, ritmo });
+  // anúncio pausado no ML (plano produto-pausado-descarta, ADR-016): UMA instância para as regras e a fila (o teto de
+  // remoções do Etiqueta e o aviso dele valem pelos dois caminhos)
+  const inativos = createAnunciosInativos({ db, catalogo });
+  const envios = createEnvios({ db, wa, links, ml, fast, dir, acordar, amazon, shopee, magalu, verificador, ritmo, inativos });
   const avisos = createAvisos({ db, wa, estadoBackup: dir && path.join(dir, 'backup-estado.json') });
   // receber() (ouvinte do WhatsApp) e cada envio que o espelho cria chamam acordar(): a oferta sai neste tick
   const espelho = createEspelho({ db, wa, amazon, envios, acordar });
@@ -317,11 +326,11 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
   function limparPuladasLogadas(agora) {
     for (const [k, ate] of puladasLogadas) if (ate <= agora) puladasLogadas.delete(k);
   }
-  /** Linha 'info' de `offer_title` com `message`, só se o conflito `k` ainda não foi dito; ele fica dito até `ate`. */
-  function logarUmaVez(rule, k, ate, offer_title, message, agora) {
+  /** Linha `level` ('info') de `offer_title` com `message`, só se o conflito `k` ainda não foi dito; ele fica dito até `ate`. */
+  function logarUmaVez(rule, k, ate, offer_title, message, agora, level = 'info') {
     if (puladasLogadas.has(k)) return;
     puladasLogadas.set(k, Math.max(ate, agora + 1));
-    log(rule, { level: 'info', offer_title, message });
+    log(rule, { level, offer_title, message });
   }
   // a anterior deixa de barrar quando a janela da regra ("dias sem repetir") vence
   const fimDaJanela = (rule, sentAt) => sentAt + (Number(rule.dedupe_days) || 0) * 86400000;
@@ -568,7 +577,7 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
    */
   const novaExecucao = () => ({
     paginas: new Map(), recusadas: new Set(), esperando: new Map(), vistas: new Set(), puladas: [],
-    filtradas: { filtros: 0, pausa: 0, parecidas: 0, semConferencia: 0, mlPausa: 0, mlPausaCausa: null }, conferenciaNaHora: false, porLoja: contadoresPorLoja(),
+    filtradas: { filtros: 0, pausa: 0, parecidas: 0, semConferencia: 0, mlPausa: 0, mlPausaCausa: null, inativos: 0 }, conferenciaNaHora: false, porLoja: contadoresPorLoja(),
   });
   // a regra apagada no meio da execução não grava nada do catálogo: o id pode ser reaproveitado por uma regra nova
   const regraExiste = (id) => !!db.prepare('SELECT 1 FROM rules WHERE id = ?').get(id);
@@ -614,7 +623,7 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
   function utilizavelNa(rule, previa = false) {
     let cheia = null;
     return (c) => {
-      if (!LOJAS_CATALOGO.has(c?.loja) || ml.rejectReason(c, rule) || esperaDaLoja(c) || pausada(rule, c.key)) return false;
+      if (!LOJAS_CATALOGO.has(c?.loja) || ml.rejectReason(c, rule) || esperaDaLoja(c) || pausada(rule, c.key) || inativos.bloqueado(c.key)) return false;
       if (!previa && semConferenciaAgora(c)) return false;
       if (!previa && c.loja === 'ml' && pausaLeituraMl()) return false;
       if (!motivosDeRevisao(c).length) return true;
@@ -733,6 +742,8 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
           if (ml.rejectReason(c, rule)) { exec.recusadas.add(c.key); exec.filtradas.filtros++; continue; }
           // pulada na conferência há menos de PAUSA_DESCARTADA_H (achado Q5): fora da escolha, e o cursor passa por ela
           if (pausada(rule, c.key)) { exec.recusadas.add(c.key); exec.filtradas.pausa++; continue; }
+          // anúncio recusado pelo ML há menos de 7 dias, em qualquer regra (produto-pausado-descarta): o cursor passa por ela
+          if (inativos.bloqueado(c.key)) { exec.recusadas.add(c.key); exec.filtradas.inativos++; continue; }
           // a Amazon que não teria como ser conferida agora não gasta tentativa; o cursor fica nela, como na espera
           if (!previa && semConferenciaAgora(c)) { exec.filtradas.semConferencia++; continue; }
           const espera = esperaDaLoja(c);
@@ -753,6 +764,7 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
         if (tried >= maxTries) continue;
         if (wasSent(rule, c.key)) continue;
         if (pausada(rule, c.key)) { exec.filtradas.pausa++; continue; }
+        if (inativos.bloqueado(c.key)) { exec.filtradas.inativos++; continue; }
         tried++;
         let offer;
         try { offer = await ml.resolveOffer(c); } catch (e) {
@@ -970,6 +982,9 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
           log(rule, { level: 'aviso', offer_title: offer.title, message: separada });
         } else { esperar(exec, 'revisao_cheia'); faltou(o, 'pulada', PULADA_POR.revisao_cheia, 'esperou'); }
       };
+      // anúncio pausado no ML (plano produto-pausado-descarta, T4): as chaves que esta execução viu recusadas e que o
+      // Etiqueta pode apagar; o pedido sai depois do laço de envio (tirarDoEtiqueta)
+      const paraRemover = [];
       /** O link do ML não saiu para nenhum grupo (`r` de linksPorCodigo, sem espera): descarte pela recusa ou falha da oferta. */
       const linkMlFalhou = (o, offer, r, teste) => {
         const causa = causaDoLink(r.causa);
@@ -980,7 +995,13 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
             if (!regraExiste(rule.id)) return;
             catalogoItens.registrar(rule, offer, 'descartado', [], { descartadoPor: 'recusada_ml' });
           } else pausar(rule, o.key);
-          descartar(offer, { motivo: 'recusada_ml', texto: `Descartada: o Mercado Livre recusou gerar o link (${causa}).` });
+          // recusa definitiva (anúncio pausado ou inativo): 7 dias fora da escolha de todas as regras e, se a chave é o
+          // anúncio (o catálogo do Etiqueta guarda o anúncio; na fonte antiga, o do link), pedido ao Etiqueta para apagá-la
+          // (a frase só fala do prazo se o bloqueio foi gravado: a chave sem código MLB… não fica bloqueada)
+          const definitiva = recusaDefinitiva(r.classe, r.causa);
+          const bloqueada = definitiva && inativos.marcar({ chave: o.key, titulo: offer.title, origem: 'regra' });
+          if (bloqueada && (o.catalogo || chaveDoAnuncio(o.key, offer.url))) paraRemover.push(o.key);
+          descartar(offer, { motivo: 'recusada_ml', texto: definitiva ? textoRecusadaMl(r.causa, bloqueada) : `Descartada: o Mercado Livre recusou gerar o link (${causa}).` });
           return;
         }
         falhaDaOfertaMl(o, offer, {
@@ -1001,6 +1022,8 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
         if (gastoFora >= ORCAMENTO_FALHAS_MS) { semTempo = true; break; }
         let o;
         try { o = await escolha.proxima(); } catch (e) {
+          // as recusadas pelo ML que esta execução já viu são pedidas ao Etiqueta também nesta saída (achado R3)
+          await tirarDoEtiqueta(rule, paraRemover);
           // a fonte "Central de Afiliados" com o Mercado Livre em espera (src/ml.js marca `espera`): nenhum pedido saiu e a
           // linha da espera já está no Histórico; sem linha `erro` por execução, que alertaria no WhatsApp (achado Q2, P2)
           if (e?.espera === true) return summary;
@@ -1212,6 +1235,7 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
         pausaAntes = true;
       }
       fecharAtual();
+      await tirarDoEtiqueta(rule, paraRemover); // depois dos envios: o Etiqueta fora do ar não segura nenhuma oferta
       if (parada?.motivo === 'limite') ritmo.avisarLimite(logLinha, parada); // uma linha por vez que o teto enche (CA3)
       const deFora = fraseFiltradas(exec.filtradas);
       if (!escolhidas) {
@@ -1366,6 +1390,22 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
     try { await fn(); } catch (e) { console.error(`[agendador] ${nome}:`, e?.message || e); }
   }
 
+  /**
+   * Pede ao Etiqueta que apague as ofertas recusadas pelo ML nesta execução (plano produto-pausado-descarta, T4; já
+   * marcadas em `inativos`, que confere o teto de 5 por 24 h e para na primeira falha). Uma linha `info` por removida
+   * (título e código), o `aviso` do teto (no máximo um por 24 h, por todos os caminhos) e o `aviso` da falha (no máximo
+   * um por hora por regra). Nunca lança: no console só o nome do erro.
+   */
+  async function tirarDoEtiqueta(rule, chaves) {
+    if (!chaves.length) return;
+    try {
+      const { linhas, falha } = linhasDaRemocao(await inativos.remover(chaves));
+      for (const l of linhas) log(rule, l);
+      const agora = Date.now();
+      if (falha) logarUmaVez(rule, `${rule.id}\0remocao_etiqueta`, agora + 3600000, null, falha, agora, 'aviso');
+    } catch (e) { console.error('[agendador] anúncio inativo:', e?.name || 'erro'); }
+  }
+
   /** R3 (src/catalogo-itens.js liberarFalhos): nunca lança; no console só o código do erro (o do banco traz valores). */
   function liberarFalhosDoCatalogo() {
     if (typeof catalogoItens?.liberarFalhos !== 'function') return;
@@ -1469,7 +1509,7 @@ export function createScheduler({ db, wa: waBruto, links, ml = mlDefault, fast =
 
   return {
     // acordar: o "Enviar" aprovado na revisão do catálogo (src/catalogo-itens.js) pede o tick já
-    runRule, enviarAgora, previewOffers, tick, acordar, envios, avisos, amazon, shopee, espelho, remetentes, rotinas, catalogo, catalogoItens,
+    runRule, enviarAgora, previewOffers, tick, acordar, envios, avisos, amazon, shopee, espelho, remetentes, rotinas, catalogo, catalogoItens, inativos,
     // proteção do número: `ritmo` (uso do teto e silêncio para o /state) e o `wa` embrulhado, o mesmo dos módulos daqui;
     // quem manda mensagem fora do agendador usa este `wa`, para contar no teto e respeitar a pausa mínima
     ritmo, wa,

@@ -46,6 +46,14 @@
 // tem hora marcada (agendado, repetido, Grupo vivo) é pulado com `aviso`; o "agora" espera, e o tempo em silêncio não
 // conta para as 2 h. Só o "agora" criado pelo painel com `ignorar_silencio` ("Enviar mesmo assim") sai no silêncio, e
 // nunca passa do teto. Sem `ritmo` (null), a fila é a de antes, com as próprias pausas.
+// Anúncio pausado no Mercado Livre (plano produto-pausado-descarta, T5; ADR-016): a recusa definitiva da Central ao gerar
+// o link (ErroLinkML `classe:'recusa'` com causa de RECUSAS_DEFINITIVAS, src/links.js) vira OfertaDescartada
+// ('recusada_ml', com a frase de textoRecusadaMl), no mesmo trilho do verificador: uma linha `aviso`, `resultado.descartado`
+// e nenhuma linha `erro`. Recusa desconhecida segue "link de afiliado não gerado". Com `inativos` (src/anuncios-inativos.js,
+// a instância única do agendador), a chave fica 7 dias fora da escolha das regras (a frase só fala do prazo se o bloqueio
+// foi gravado) e, depois do finalizar, o Etiqueta é chamado para apagar a oferta (só quando a chave é o anúncio do link);
+// as linhas do Histórico saem de linhasDaRemocao.
+// A vaga não é reposta: o envio da fila é um só.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -54,12 +62,13 @@ import express from 'express';
 import { addLog, getSetting } from './db.js';
 import * as lojasPadrao from './lojas.js';
 import * as rastreio from './rastreio.js';
-import { LIMITE_SHOPEE_ATINGIDO } from './links.js';
+import { LIMITE_SHOPEE_ATINGIDO, ErroLinkML, RECUSAS_DEFINITIVAS, CAUSAS_CENTRAL } from './links.js';
+import { BLOQUEIO_INATIVO_DIAS, TETO_REMOCOES_24H } from './anuncios-inativos.js';
 import { LinkNaoResolvido } from './amazon.js';
 import { ErroShopee, LinkShopeeNaoResolvido, LINK_SHOPEE, RE_ID_AFILIADO, RE_SUB_ID, extrairIds } from './shopee.js';
 import { LinkMagaluNaoResolvido, LINK_MAGALU, RE_LOJA_MAGALU, extrairProdutoMagalu } from './magalu.js';
 import { mesclarOferta } from './oferta-texto.js';
-import { hostPermitido } from './ml.js';
+import { hostPermitido, offerKey, itemDoAnuncio } from './ml.js';
 import { montarEnquete } from './whatsapp.js';
 import { renderTemplate, discountPct } from './template.js';
 import { centavos, comFraseMaisBarata, maisBarataOBastante, textoNaoMaisBarata, textoPassou } from './parecido.js';
@@ -72,12 +81,67 @@ import { OfertaDescartada, MOTIVOS_VERIFICADOR, FRESCOR_MIN, MARGEM_AGENDADO_MIN
 /** Disparo manual agendado para longe, de uma loja que o verificador não consegue conferir (ela sairia sem preço novo ou nunca). */
 export const SEM_CONFERENCIA_AGENDADO = `Esta loja não tem conferência de preço: agende para até ${FRESCOR_MIN - MARGEM_AGENDADO_MIN} min ou envie agora.`;
 
+// ---------- anúncio pausado no Mercado Livre (plano produto-pausado-descarta): textos e regras comuns à fila e às regras
+const CAUSAS_DEFINITIVAS = new Set(RECUSAS_DEFINITIVAS.map((r) => r.causa));
+/** A falha do link é a recusa definitiva do ML (só `classe:'recusa'` com causa de RECUSAS_DEFINITIVAS)? */
+export const recusaDefinitiva = (classe, causa) => classe === 'recusa' && CAUSAS_DEFINITIVAS.has(causa);
+/**
+ * Linha do Histórico (e motivo de cada grupo) da oferta recusada: a frase fixa da causa, nunca o texto da extensão.
+ * `bloqueada`: o bloqueio de 7 dias foi gravado (inativos.marcar devolveu true); sem ele (chave que não é MLB…, como um
+ * meli.la, ou fila sem o agendador), a frase não fala do prazo.
+ */
+export function textoRecusadaMl(causa, bloqueada = true) {
+  const porque = CAUSAS_DEFINITIVAS.has(causa) ? CAUSAS_CENTRAL[causa] : CAUSAS_CENTRAL.anuncio_inativo;
+  const frase = `${MOTIVOS_VERIFICADOR.recusada_ml} (${porque}).`;
+  return bloqueada === true ? `${frase} Ela fica ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras.` : frase;
+}
+/**
+ * Por que o Etiqueta não apagou a oferta (causas de catalogo.removerAnuncio e de inativos.remover), em português simples.
+ * Sem o Etiqueta configurado (`nao_configurada`) não há linha: inativos.remover fica em silêncio.
+ */
+export const CAUSAS_REMOCAO = Object.freeze({
+  token_recusado: 'o Etiqueta recusou o token',
+  desligada: 'a API do Etiqueta está desligada',
+  etiqueta_antigo: 'o Etiqueta precisa ser atualizado para apagar ofertas',
+  fora_do_ar: 'o Etiqueta não respondeu',
+  resposta_inesperada: 'o Etiqueta respondeu algo que não esperávamos',
+  erro_interno: 'o programa não conseguiu gravar o registro',
+  nao_encontrado: 'o código do anúncio não é válido',
+});
+export const textoRemovida = (chave) => `Saiu do catálogo do Etiqueta: ${chave} (o anúncio está pausado ou inativo no Mercado Livre).`;
+/** O prazo do pedido acabou depois de ele sair: o Etiqueta pode ter apagado a oferta (inativos.remover, `incerta`). */
+export const textoIncerta = (chave) => `Pode ter saído do catálogo do Etiqueta: ${chave} (o Etiqueta demorou a responder; o anúncio está pausado ou inativo no Mercado Livre).`;
+export const textoFalhaRemocao = (causa) => `Catálogo do Etiqueta: não consegui apagar a oferta recusada pelo Mercado Livre (${
+  Object.hasOwn(CAUSAS_REMOCAO, causa ?? '') ? CAUSAS_REMOCAO[causa] : CAUSAS_REMOCAO.resposta_inesperada}). Ela continua ${BLOQUEIO_INATIVO_DIAS} dias fora da escolha de todas as regras.`;
+export const TEXTO_TETO_REMOCOES = `Catálogo do Etiqueta: já tirei ${TETO_REMOCOES_24H} ofertas do catálogo nas últimas 24 h, o limite. `
+  + `As próximas recusadas ficam só fora da escolha por ${BLOQUEIO_INATIVO_DIAS} dias e continuam no Etiqueta. `
+  + 'Se forem muitas seguidas, a resposta do Mercado Livre pode ter mudado: confira o Histórico.';
+/**
+ * Linhas do Histórico do resultado de inativos.remover(): uma `info` por oferta removida (título e código), o `aviso` da
+ * que pode ter saído (`incerta`: o Etiqueta demorou a responder; título e código) e o `aviso` do teto (só com
+ * `avisarTeto`); `falha`: o texto do `aviso` da falha (o freio de um por hora é de quem chama) ou null.
+ * `ausente` não gera linha. Nenhuma linha é `erro` (que alertaria por WhatsApp).
+ */
+export function linhasDaRemocao(r) {
+  const linhas = [];
+  const titulo = (x) => (typeof x?.titulo === 'string' && x.titulo ? x.titulo : null);
+  for (const x of Array.isArray(r?.removidas) ? r.removidas : []) {
+    linhas.push({ level: 'info', offer_title: titulo(x), message: textoRemovida(x?.chave) });
+  }
+  if (r?.incerta) linhas.push({ level: 'aviso', offer_title: titulo(r.incerta), message: textoIncerta(r.incerta.chave) });
+  if (r?.avisarTeto === true) linhas.push({ level: 'aviso', message: TEXTO_TETO_REMOCOES });
+  return { linhas, falha: r?.falha ? textoFalhaRemocao(r.falha) : null };
+}
+/** O código da chave é o anúncio do link? Só então o Etiqueta é chamado (a página /p/MLB… é do catálogo do ML, não um anúncio). */
+export const chaveDoAnuncio = (chave, url) => typeof chave === 'string' && itemDoAnuncio(url) === chave;
+
 const { PLATAFORMAS, LojaNaoConectada, SubIdIndisponivel } = lojasPadrao;
 
 /** Hora 'H:MM' ou 'HH:MM' (00:00 a 23:59), a do Repetir; também a da grade (src/grade.js) e das rotinas (src/rotinas.js). */
 export const HHMM = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const DATA = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DIA = 86400000;
+const HORA = 3600000;
 const ATRASO_MAX = 2 * 3600000;    // agendado único com mais que isso de atraso não sai mais (vira erro)
 const FOTO_SEM_USO = 7 * DIA;      // foto sem envio ativo é apagada 7 dias depois do último uso
 const MAX_TEXTO = 4096;
@@ -479,9 +543,11 @@ function origemDoLog(tipo, p) {
  * `lojas`: o módulo src/lojas.js (injetável nos testes). O Identificar do Disparo manual (identificar) usa os mesmos
  * ml/amazon/shopee/magalu/lojas do envio. `verificador`: createVerificador de src/verificador.js; sem ele (null), a
  * oferta sai sem a conferência de preço e estoque (ver o topo). `ritmo`: createRitmo de src/ritmo.js, a proteção do
- * número (ver o topo); sem ele (null), sem teto nem silêncio, com as pausas próprias da fila.
+ * número (ver o topo); sem ele (null), sem teto nem silêncio, com as pausas próprias da fila. `inativos`:
+ * createAnunciosInativos de src/anuncios-inativos.js, a MESMA instância das regras (o teto de remoções soma os dois
+ * caminhos); sem ele (null), a oferta recusada pelo ML é descartada igual, sem bloqueio nem pedido ao Etiqueta.
  */
-export function createEnvios({ db, wa, links, ml, fast = false, dir = null, acordar = null, amazon = null, shopee = null, magalu = null, lojas = lojasPadrao, verificador = null, ritmo = null } = {}) {
+export function createEnvios({ db, wa, links, ml, fast = false, dir = null, acordar = null, amazon = null, shopee = null, magalu = null, lojas = lojasPadrao, verificador = null, ritmo = null, inativos = null } = {}) {
   // o agendador já passa o `wa` embrulhado (embrulhar de novo devolve o mesmo); quem passa só o ritmo também conta
   if (ritmo) wa = ritmo.embrulhar(wa);
   const pastaFotos = dir ? path.join(dir, 'uploads') : null;
@@ -1383,7 +1449,13 @@ export function createEnvios({ db, wa, links, ml, fast = false, dir = null, acor
         ? textoPassou({ title: pa.titulo, preco: precoAnterior, sent_at: pa.enviada_em }, offer.price, Date.now()) : null;
       let porGrupo; const avisos = [];
       // Amazon: sempre https://www.amazon.com.br/dp/<ASIN>?tag=<tag>, montado do ASIN (nunca o link que veio)
-      try { porGrupo = await linksPorGrupo(p, etiqueta, jids, avisos); } catch (e) { throw semLink(e); }
+      // a recusa definitiva do ML (anúncio pausado ou inativo) é descarte, não falha do link (plano produto-pausado-descarta)
+      try { porGrupo = await linksPorGrupo(p, etiqueta, jids, avisos); } catch (e) {
+        if (!semEtiqueta && e instanceof ErroLinkML && recusaDefinitiva(e.classe, e.causa)) {
+          throw new OfertaDescartada('recusada_ml', textoRecusadaMl(e.causa, bloquearAnuncioInativo(p)));
+        }
+        throw semLink(e);
+      }
       const textos = new Map(); // link → texto: um por código, não por grupo
       const textoDe = (link) => {
         if (!textos.has(link)) {
@@ -1486,7 +1558,9 @@ export function createEnvios({ db, wa, links, ml, fast = false, dir = null, acor
    * `ocorrencia`: o next_run_at que quem chamou viu vencido (processarPendentes); se ele mudou nesse meio-tempo
    * (pausado e retomado para o próximo horário), não envia. Sem ela, vale o next_run_at atual.
    * Oferta barrada pelo verificador (OfertaDescartada no preparar): uma linha `aviso` com o motivo, o mesmo texto em cada
-   * grupo que faltava (ok = 0) e `resultado.descartado`; nenhuma linha `erro` no log (D8).
+   * grupo que faltava (ok = 0) e `resultado.descartado`; nenhuma linha `erro` no log (D8). A recusada pelo Mercado
+   * Livre ('recusada_ml') vai pelo mesmo trilho: fica bloqueada já no preparar (bloquearAnuncioInativo) e, depois do
+   * finalizar, é pedida ao Etiqueta (tirarAnuncioInativo).
    * Com `ritmo`: antes de preparar (link, conferência de preço) e antes de cada grupo, liberado(); sem vaga no teto (uma
    * linha `aviso` por episódio, de avisarLimite) ou com o silêncio começando no meio, o resto fica para depois (`adiado`).
    * → { ok, erro } da ocorrência (mais `adiado: true` se o resto voltou à fila), ou { pulado: true } se outro já está
@@ -1591,7 +1665,43 @@ export function createEnvios({ db, wa, links, ml, fast = false, dir = null, acor
       if (!adiado) seguradoPeloTeto.delete(n);
       finalizar(e, ocorrencia, { ok, erro, motivo, descartado, adiado });
     }
+    // anúncio pausado no ML: depois do envio fechado (o Etiqueta fora do ar não segura o estado do envio)
+    if (descartado === 'recusada_ml') await tirarAnuncioInativo(p, log);
     return adiado ? { ok, erro, adiado: true } : { ok, erro };
+  }
+
+  /**
+   * A oferta da fila recusada pelo Mercado Livre (plano produto-pausado-descarta, T5): marca a chave do link (offerKey,
+   * a mesma das regras) com origem 'fila', 7 dias fora da escolha das regras. → true se o bloqueio foi gravado (a frase
+   * do descarte só fala do prazo nesse caso). Sem `inativos` ou com chave que não é MLB…, false. Nunca lança.
+   */
+  function bloquearAnuncioInativo(p) {
+    if (!inativos || typeof p?.url !== 'string') return false;
+    try { return inativos.marcar({ chave: offerKey(p.url), titulo: p.offer?.title, origem: 'fila' }) === true; } catch { return false; }
+  }
+
+  // freio do aviso de falha da remoção na fila: no máximo um por hora (só em memória; um reinício pode repetir um)
+  let falhaRemocaoAvisadaEm = null;
+  /**
+   * Depois do envio descartado pela recusa do Mercado Livre (já bloqueado por bloquearAnuncioInativo): pede ao Etiqueta
+   * que apague a oferta, só se a chave é o anúncio do link (chaveDoAnuncio, e o caminho é o de um anúncio com esse
+   * código: produtoMl, para um `pdp_filters` num endereço qualquer não decidir o código pedido). As linhas do Histórico
+   * vêm de linhasDaRemocao, pelo `log` do envio. Sem `inativos` ou sem bloqueio, nada. Nunca lança: o envio já terminou
+   * (no console só o nome do erro).
+   */
+  async function tirarAnuncioInativo(p, log) {
+    if (!inativos || typeof p?.url !== 'string') return;
+    try {
+      const chave = offerKey(p.url);
+      if (!inativos.bloqueado(chave) || !chaveDoAnuncio(chave, p.url) || produtoMl(p.url)?.chave !== chave) return;
+      const { linhas, falha } = linhasDaRemocao(await inativos.remover([chave]));
+      for (const l of linhas) log(l);
+      const agora = Date.now();
+      if (falha && (falhaRemocaoAvisadaEm == null || agora - falhaRemocaoAvisadaEm >= HORA)) {
+        falhaRemocaoAvisadaEm = agora;
+        log({ level: 'aviso', message: falha });
+      }
+    } catch (err) { console.error('[envios] anúncio inativo:', err?.name || 'erro'); }
   }
 
   /**

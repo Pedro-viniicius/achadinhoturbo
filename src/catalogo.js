@@ -5,7 +5,7 @@
 //
 // - createCatalogo({ db, fetch, lerConexao, agora, timeoutMs, orcamentoMs, esperar }) →
 //   { testar(), situacao(), ultimaVerificacao(), candidatos(cfg, ctx), avancar(ruleId, paginas, tratada),
-//     recomecar(ruleId), esquecerRegra(ruleId), confirmarPreco(asin) }
+//     recomecar(ruleId), esquecerRegra(ruleId), confirmarPreco(asin), removerAnuncio(mlb) }
 //   - Conexão lida a cada chamada: `lerConexao()` → { endereco, caminho_token } (o servidor passa
 //     `() => segredosDe(db, 'catalogo')`); sem ele, a linha 'catalogo' de `conexoes` (config).
 //   - Endereço (D3): só `http://localhost:<porta>` ou `http://127.0.0.1:<porta>`, conferido de novo a cada
@@ -61,6 +61,9 @@
 //     plano rodar-sozinho-entrega1). Nunca lança; resultados e causas no comentário da função. Fila única, sem
 //     corpo, só Authorization, redirect:'error', timeout por pedido, corpo até 4 KiB. Não muda situacao(). O freio
 //     curto do Etiqueta (429 `intervalo`/`ocupado`) é esperado dentro da fila e o pedido é refeito.
+//   - removerAnuncio(mlb): POST /api/v1/ml/<MLB>/anuncio-inativo (o Etiqueta apaga a oferta do ML cujo anúncio está
+//     pausado ou inativo; plano produto-pausado-descarta). Nunca lança; resultados e causas no comentário da função.
+//     Fila única, sem corpo, só Authorization, redirect:'error', prazo de 5 s, corpo até 4 KiB. Não muda situacao().
 // - Puros: paraCandidato(oferta), motivosDeRevisao(c, { precoLista }), quedaDePreco(lista, conferido), emCentavos(v), limparFonteCatalogo(config), precisaEtiqueta(sources),
 //   filtroDe(config), enderecoValido(v), caminhoValido(v), fraseDoTeste(resultado, dados), lerPrecoEm(texto).
 // - settings.catalogo_verificacao (contrato com src/conexoes.js, etapa 3): { verificado_em, total,
@@ -101,6 +104,9 @@ const PAGINAS_LEITURA = 10;      // demais leituras
 const MAX_CURSOR = 500;
 const MAX_CATEGORIAS_RESPOSTA = 1000;
 const MAX_CORPO_CONFIRMAR = 4096; // a resposta da confirmação de preço tem algumas dezenas de bytes
+const MAX_CORPO_REMOCAO = 4096;   // a resposta da remoção tem algumas dezenas de bytes
+/** Prazo (ms) do pedido de remoção de anúncio inativo: o Etiqueta fora do ar não pode segurar o envio. */
+export const TIMEOUT_REMOCAO = 5000;
 const PRECO_MAX = 10_000_000;     // o mesmo teto de preço dos outros caminhos (catalogo-itens.js, envios.js)
 /** Motivos do 429 (freio da confirmação) que o contrato do Etiqueta define. */
 const MOTIVOS_FREIO = Object.freeze(['ocupado', 'pausa', 'intervalo', 'teto', 'rodada']);
@@ -707,6 +713,58 @@ export function createCatalogo({ db, fetch: f, lerConexao, agora = Date.now, tim
     }
   }
 
+  // ------------------------------------------------------------ remoção de anúncio inativo (Mercado Livre)
+
+  /**
+   * Pede ao Etiqueta para apagar a oferta do ML cujo anúncio a Central recusou por estar pausado ou inativo
+   * (POST /api/v1/ml/<MLB>/anuncio-inativo; plano produto-pausado-descarta). → { resultado:'removido' } |
+   * { resultado:'ausente' } (404: o Etiqueta não tem a oferta, ou já a apagou) | { resultado:'falha', causa }. causa:
+   * nao_encontrado (código fora de MLB + 6 a 20 dígitos, sem pedido nenhum) | nao_configurada (sem endereço e caminho
+   * válidos, ou sem token legível no arquivo) | token_recusado (401) | desligada (503) | etiqueta_antigo (405: o
+   * Etiqueta ainda não tem a rota) | fora_do_ar (rede, conexão recusada, 5xx) | talvez_removido (o prazo acabou depois
+   * de o pedido sair: o Etiqueta espera a vez dele até 30 s e pode ter apagado mesmo assim) | resposta_inesperada (3xx,
+   * 400, 403, outro status, JSON fora do contrato). Nunca lança. Na fila única, POST sem corpo, só Authorization,
+   * redirect:'error', prazo de TIMEOUT_REMOCAO (ou o timeoutMs da instância, se menor) e corpo até 4 KiB. Não muda
+   * situacao(). O token só existe dentro desta função e nunca vai no resultado.
+   */
+  async function removerAnuncio(mlb) {
+    try {
+      if (typeof mlb !== 'string' || !RE_ML.test(mlb)) return falhaConfirmar('nao_encontrado');
+      const c = conexao();
+      if (!c.configurada) return falhaConfirmar('nao_configurada');
+      return await naFila(async () => {
+        const lido = await lerToken(c.caminho);
+        if (!lido.token) return falhaConfirmar('nao_configurada');
+        const url = new URL(`/api/v1/ml/${mlb}/anuncio-inativo`, `${c.endereco}/`);
+        let r;
+        try {
+          r = await doFetch(url.href, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(Math.min(timeoutMs, TIMEOUT_REMOCAO)),
+            headers: { Authorization: `Bearer ${lido.token}` },
+          });
+        } catch (e) {
+          // o prazo (AbortSignal.timeout) acabou com o pedido no ar: resultado incerto, não "fora do ar"
+          return falhaConfirmar(e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'talvez_removido' : 'fora_do_ar');
+        }
+        const status = Number(r?.status) || 0;
+        if (status !== 200) {
+          try { await r?.body?.cancel?.(); } catch { /* corpo já fechado */ }
+          if (status === 404) return { resultado: 'ausente' };
+          if (status === 401) return falhaConfirmar('token_recusado');
+          if (status === 503) return falhaConfirmar('desligada');
+          if (status === 405) return falhaConfirmar('etiqueta_antigo');
+          if (status >= 500 || status === 0) return falhaConfirmar('fora_do_ar');
+          return falhaConfirmar('resposta_inesperada');
+        }
+        const { json, recusado } = await lerCorpoLimitado(r, MAX_CORPO_REMOCAO);
+        if (recusado || !json || typeof json !== 'object' || Array.isArray(json)) return falhaConfirmar('resposta_inesperada');
+        return json.versao === 1 && json.resultado === 'removido' ? { resultado: 'removido' } : falhaConfirmar('resposta_inesperada');
+      });
+    } catch {
+      return falhaConfirmar('resposta_inesperada');
+    }
+  }
+
   // --------------------------------------------------------------------------------------- cursores
 
   const cursorDe = (ruleId, filtro) => db.prepare('SELECT cursor, pronto FROM catalogo_cursores WHERE rule_id = ? AND filtro = ?').get(ruleId, filtro) ?? null;
@@ -919,5 +977,5 @@ export function createCatalogo({ db, fetch: f, lerConexao, agora = Date.now, tim
     db.prepare('DELETE FROM catalogo_cursores WHERE rule_id = ?').run(ruleId);
   }
 
-  return { testar, situacao, ultimaVerificacao, candidatos, primeiraLeitura, avancar, recomecar, esquecerRegra, confirmarPreco };
+  return { testar, situacao, ultimaVerificacao, candidatos, primeiraLeitura, avancar, recomecar, esquecerRegra, confirmarPreco, removerAnuncio };
 }

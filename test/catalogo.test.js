@@ -15,7 +15,7 @@ import { openDb, addLog, getSetting } from '../src/db.js';
 import {
   createCatalogo, paraCandidato, motivosDeRevisao, limparFonteCatalogo, precisaEtiqueta, filtroDe,
   enderecoValido, caminhoValido, ErroCatalogo, MENSAGENS_CATALOGO, ERROS_FONTE, fraseDoTeste, emCentavos,
-  lerPrecoEm, IDADE_CATALOGO_CONFERIDO_H, QUEDA_REVISAO_PCT, quedaDePreco,
+  lerPrecoEm, IDADE_CATALOGO_CONFERIDO_H, QUEDA_REVISAO_PCT, quedaDePreco, TIMEOUT_REMOCAO,
 } from '../src/catalogo.js';
 import { candidatesFor } from '../src/ml.js';
 
@@ -1571,6 +1571,182 @@ test('CA1.3: confirmarPreco entra na fila única: nunca dois pedidos ao mesmo te
   // pelo servidor de verdade: sem Origin, sem cookie e sem corpo
   const posts = srv.cabecalhos.filter((h) => h['content-length'] != null && h['content-length'] !== '0');
   assert.deepEqual(posts, [], 'nenhum pedido com corpo');
+  for (const h of srv.cabecalhos) { assert.equal(h.origin, undefined); assert.equal(h.cookie, undefined); }
+});
+
+// ------------------------------------------------- removerAnuncio (plano produto-pausado-descarta, T2; CA4)
+const MLB_OK = 'MLB4123456789';
+const ROTA_REMOVER = `/api/v1/ml/${MLB_OK}/anuncio-inativo`;
+const REMOVIDO = { versao: 1, resultado: 'removido' };
+
+test('T2/CA4: removerAnuncio faz POST sem corpo, só Authorization, redirect:error, na rota do código e devolve removido', async () => {
+  const f = fetchDe(() => ({ status: 200, corpo: REMOVIDO }));
+  const { cat } = cliente({ fetch: f, caminho: arquivoToken() });
+  assert.deepEqual(await cat.removerAnuncio(MLB_OK), { resultado: 'removido' });
+  assert.equal(f.chamadas.length, 1);
+  const { url, init } = f.chamadas[0];
+  assert.equal(url, `http://127.0.0.1:8765${ROTA_REMOVER}`);
+  assert.deepEqual(Object.keys(init).sort(), ['headers', 'method', 'redirect', 'signal']);
+  assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.body, undefined);
+  assert.ok(init.signal instanceof AbortSignal);
+  assert.deepEqual(Object.keys(init.headers), ['Authorization']);
+  assert.equal(init.headers.Authorization, `Bearer ${TOKEN}`);
+  assert.ok(!url.includes(TOKEN));
+  // os limites do formato: 6 e 20 dígitos valem
+  for (const mlb of ['MLB123456', `MLB${'9'.repeat(20)}`]) {
+    const g = fetchDe(() => ({ status: 200, corpo: REMOVIDO }));
+    assert.deepEqual(await cliente({ fetch: g, caminho: arquivoToken() }).cat.removerAnuncio(mlb), { resultado: 'removido' }, mlb);
+    assert.equal(new URL(g.chamadas[0].url).pathname, `/api/v1/ml/${mlb}/anuncio-inativo`);
+  }
+});
+
+test('T2/CA4: removerAnuncio, mapa das respostas do Etiqueta (os dois 404, 400, 401, 403, 405, 503, 5xx, 3xx, rede e JSON fora do contrato)', async () => {
+  const casos = [
+    ['404 oferta não encontrada', { status: 404, corpo: { error: 'oferta do Mercado Livre não encontrada' } }, { resultado: 'ausente' }],
+    ['404 rota não encontrada', { status: 404, corpo: { error: 'rota não encontrada' } }, { resultado: 'ausente' }],
+    ['400', { status: 400, corpo: { error: 'esta rota não aceita corpo' } }, { resultado: 'falha', causa: 'resposta_inesperada' }],
+    ['401', { status: 401, corpo: { error: 'token ausente ou inválido' } }, { resultado: 'falha', causa: 'token_recusado' }],
+    ['403', { status: 403, corpo: { error: 'host não permitido' } }, { resultado: 'falha', causa: 'resposta_inesperada' }],
+    ['405 (Etiqueta antigo)', { status: 405, corpo: { error: 'a API v1 só aceita GET' }, headers: { allow: 'GET' } }, { resultado: 'falha', causa: 'etiqueta_antigo' }],
+    ['503', { status: 503, corpo: { error: 'API desligada' } }, { resultado: 'falha', causa: 'desligada' }],
+    ['500', { status: 500, corpo: { error: 'erro interno na API v1' } }, { resultado: 'falha', causa: 'fora_do_ar' }],
+    ['502', { status: 502, corpo: null }, { resultado: 'falha', causa: 'fora_do_ar' }],
+    ['504', { status: 504, corpo: null }, { resultado: 'falha', causa: 'fora_do_ar' }],
+    ['302', { status: 302, corpo: null }, { resultado: 'falha', causa: 'resposta_inesperada' }],
+    ['204', { status: 204, corpo: null }, { resultado: 'falha', causa: 'resposta_inesperada' }],
+    ['429', { status: 429, corpo: { versao: 1, resultado: 'freio' } }, { resultado: 'falha', causa: 'resposta_inesperada' }],
+    // 200 fora do contrato
+    ...[
+      { versao: 1, resultado: 'removida' }, { versao: 1 }, { versao: 2, resultado: 'removido' }, { resultado: 'removido' },
+      { versao: '1', resultado: 'removido' }, [REMOVIDO], null, 'removido', { versao: 1, resultado: 'ausente' },
+    ].map((corpo) => [`200 ${JSON.stringify(corpo)}`, { status: 200, corpo }, { resultado: 'falha', causa: 'resposta_inesperada' }]),
+  ];
+  for (const [nome, resposta, esperado] of casos) {
+    const f = fetchEmSequencia([resposta]);
+    assert.deepEqual(await cliente({ fetch: f, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), esperado, nome);
+    assert.deepEqual(f.chamadas, [`POST ${ROTA_REMOVER}`], nome);
+  }
+  // rede: erro, algo que nem é Error, e fetch sem resposta
+  for (const [nome, f] of [
+    ['ECONNREFUSED', async () => { throw new Error('ECONNREFUSED'); }],
+    ['texto', async () => { throw 'texto'; }],
+    ['undefined', async () => undefined],
+  ]) {
+    assert.deepEqual(await cliente({ fetch: f, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'fora_do_ar' }, nome);
+  }
+  // o prazo acabou com o pedido já enviado (achado S1): o Etiqueta pode ter apagado, então o resultado é incerto
+  for (const [nome, f] of [
+    ['TimeoutError', async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); }],
+    ['AbortError', async () => { throw new DOMException('This operation was aborted', 'AbortError'); }],
+  ]) {
+    assert.deepEqual(await cliente({ fetch: f, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'talvez_removido' }, nome);
+  }
+});
+
+test('T2/CA4: removerAnuncio pelo servidor de verdade: JSON quebrado, corpo grande, redirecionamento não seguido e o 405 do Etiqueta antigo', async (t) => {
+  for (const [nome, bruto] of [['JSON quebrado', '{"versao": 1, "resul'], ['corpo grande', JSON.stringify({ ...REMOVIDO, x: 'a'.repeat(64 * 1024) })]]) {
+    const srv = await servidor(() => ({ status: 200, bruto }));
+    try {
+      assert.deepEqual(await cliente({ endereco: srv.endereco, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'resposta_inesperada' }, nome);
+    } finally { await srv.fechar(); }
+  }
+  const alvo = [];
+  const desvio = await servidor((url, headers, req) => {
+    if (req.url.startsWith('/destino')) { alvo.push(headers.authorization ?? null); return { status: 200, corpo: REMOVIDO }; }
+    return { status: 307, corpo: {}, headers: { location: '/destino' } };
+  });
+  t.after(desvio.fechar);
+  assert.deepEqual(await cliente({ endereco: desvio.endereco, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'fora_do_ar' });
+  assert.deepEqual(alvo, [], 'o token nunca vai a outro endereço');
+  // o Etiqueta anterior à rota: 405 com Allow: GET para qualquer POST na v1
+  const pedidos = [];
+  const antigo = await servidor((url, headers, req) => { pedidos.push({ metodo: req.method, rota: req.url, corpo: headers['content-length'] ?? null }); return { status: 405, corpo: { error: 'método não permitido' }, headers: { allow: 'GET' } }; });
+  t.after(antigo.fechar);
+  assert.deepEqual(await cliente({ endereco: antigo.endereco, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'etiqueta_antigo' });
+  assert.equal(pedidos.length, 1);
+  assert.deepEqual([pedidos[0].metodo, pedidos[0].rota], ['POST', ROTA_REMOVER]);
+  assert.ok(pedidos[0].corpo == null || pedidos[0].corpo === '0', 'sem corpo');
+});
+
+test('T2/CA4/S1: removerAnuncio com tempo esgotado depois do pedido vira talvez_removido (conexão recusada segue fora_do_ar); o prazo é de 5 s mesmo com o timeout da instância maior', { timeout: 20000 }, async (t) => {
+  assert.equal(TIMEOUT_REMOCAO, 5000);
+  const parado = await servidor(() => 'manual');
+  t.after(parado.fechar);
+  // timeout da instância menor que o da remoção: vale o menor
+  assert.deepEqual(await cliente({ endereco: parado.endereco, caminho: arquivoToken(), timeoutMs: 150 }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'talvez_removido' });
+  // conexão recusada (nada escutando na porta, 127.0.0.1): o pedido nem saiu; o fetch de verdade, para o erro ser o da rede
+  const fechado = await servidor(() => ({ status: 200, corpo: REMOVIDO }));
+  const enderecoFechado = fechado.endereco;
+  await fechado.fechar();
+  assert.deepEqual(await cliente({ fetch: fetchOriginal, endereco: enderecoFechado, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'fora_do_ar' });
+  // o padrão da instância é 15 s; a remoção desiste em 5 s
+  const inicio = performance.now();
+  assert.deepEqual(await cliente({ endereco: parado.endereco, caminho: arquivoToken() }).cat.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'talvez_removido' });
+  const ms = performance.now() - inicio;
+  assert.ok(ms >= 4900 && ms < 9000, `desistiu em ${Math.round(ms)} ms`);
+});
+
+test('T2/CA4: removerAnuncio com código fora de MLB + 6 a 20 dígitos, sem conexão ou sem token: falha sem rede', async () => {
+  const f = fetchDe(() => ({ status: 200, corpo: REMOVIDO }));
+  const { cat } = cliente({ fetch: f, caminho: arquivoToken() });
+  for (const m of ['mlb4123456789', 'MLB12345', `MLB${'1'.repeat(21)}`, 'MLB-4123456789', 'MLB412345678/', 'MLB4123456789/../x', 'MLB41234%2F6789',
+    `${MLB_OK}\n`, ` ${MLB_OK}`, `${MLB_OK}?x=1`, 'MLA4123456789', 'ASIN:B0ABCDEF12', '', null, undefined, 4123456789, {}, [MLB_OK]]) {
+    assert.deepEqual(await cat.removerAnuncio(m), { resultado: 'falha', causa: 'nao_encontrado' }, JSON.stringify(m));
+  }
+  const semConexao = createCatalogo({ db: banco().db, fetch: f, lerConexao: () => ({ endereco: 'http://127.0.0.1:8765' }) });
+  assert.deepEqual(await semConexao.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'nao_configurada' });
+  const enderecoDeFora = createCatalogo({ db: banco().db, fetch: f, lerConexao: () => ({ endereco: 'http://192.168.0.2:8765', caminho_token: arquivoToken() }) });
+  assert.deepEqual(await enderecoDeFora.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'nao_configurada' });
+  const quebrada = createCatalogo({ db: banco().db, fetch: f, lerConexao: () => { throw new Error('banco'); } });
+  assert.deepEqual(await quebrada.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'nao_configurada' });
+  const semArquivo = cliente({ fetch: f, caminho: path.join(pastaTemp('vazia'), 'api_token.txt') }).cat;
+  assert.deepEqual(await semArquivo.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'nao_configurada' });
+  const tokenRuim = cliente({ fetch: f, caminho: arquivoToken('curto') }).cat;
+  assert.deepEqual(await tokenRuim.removerAnuncio(MLB_OK), { resultado: 'falha', causa: 'nao_configurada' });
+  assert.equal(f.chamadas.length, 0);
+});
+
+test('T2/CA4: removerAnuncio não muda a situação do catálogo, nunca lança e o token não aparece no resultado', async () => {
+  const { db } = banco();
+  let relogio = 100;
+  const eco = (status) => async (url, init) => new Response(JSON.stringify({ error: `token ${init.headers.Authorization}` }), { status });
+  const respostas = [
+    eco(401), eco(503), eco(405), eco(404), eco(400), eco(500),
+    async (url, init) => new Response(`{"versao":1, ${init.headers.Authorization}`, { status: 200 }),
+    async (url, init) => new Response(JSON.stringify({ versao: 1, resultado: init.headers.Authorization }), { status: 200 }),
+    async (url, init) => { throw new Error(`falhou: ${init.headers.Authorization}`); },
+    async () => { throw Object.assign(new TypeError('fetch failed'), { cause: new Error(TOKEN) }); },
+    async () => ({ get status() { throw new Error(TOKEN); } }),
+    async () => new Response(JSON.stringify(REMOVIDO), { status: 200 }),
+  ];
+  let i = 0;
+  const f = async (...a) => respostas[i++](...a);
+  const { cat } = cliente({ db, fetch: f, caminho: arquivoToken(), agora: () => relogio });
+  const antes = cat.situacao();
+  const saidas = [];
+  for (let k = 0; k < respostas.length; k++) { relogio += 100; saidas.push(await cat.removerAnuncio(MLB_OK)); }
+  assert.deepEqual(saidas.map((s) => s.causa ?? s.resultado), ['token_recusado', 'desligada', 'etiqueta_antigo', 'ausente', 'resposta_inesperada',
+    'fora_do_ar', 'resposta_inesperada', 'resposta_inesperada', 'fora_do_ar', 'fora_do_ar', 'resposta_inesperada', 'removido']);
+  for (const s of saidas) assert.ok(['removido', 'ausente', 'falha'].includes(s.resultado) && Object.keys(s).every((k) => ['resultado', 'causa'].includes(k)), JSON.stringify(s));
+  assert.deepEqual(cat.situacao(), antes, 'nem a falha nem o sucesso mudam a situação');
+  assert.equal(getSetting(db, 'catalogo_verificacao', null), null, 'nada gravado');
+  assert.ok(!JSON.stringify(saidas).includes(TOKEN.slice(8, 30)));
+});
+
+test('T2/CA4: removerAnuncio entra na fila única: nunca dois pedidos ao mesmo tempo no Etiqueta', async (t) => {
+  const ofertas = etiqueta({ ofertas: [oferta(1)] });
+  const srv = await servidor((url, headers, req) => {
+    if (req.method === 'POST') return { status: 200, corpo: url.includes('/anuncio-inativo') ? REMOVIDO : CONFIRMADO };
+    return ofertas(url, headers);
+  }, { atraso: 40 });
+  t.after(srv.fechar);
+  const { cat } = cliente({ endereco: srv.endereco, caminho: arquivoToken() });
+  const [a, b, c] = await Promise.all([cat.removerAnuncio(MLB_OK), cat.testar(), cat.confirmarPreco(ASIN_OK)]);
+  assert.deepEqual([a.resultado, b.resultado, c.resultado], ['removido', 'ok', 'confirmado']);
+  assert.equal(srv.cabecalhos.length, 3);
+  assert.equal(srv.maxEmVoo, 1);
   for (const h of srv.cabecalhos) { assert.equal(h.origin, undefined); assert.equal(h.cookie, undefined); }
 });
 
