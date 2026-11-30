@@ -12,6 +12,13 @@ O app roda como serviço de usuário do systemd `achadinhoturbo` (porta 3737, `n
 
 Escolha o modo pelo argumento (`$ARGUMENTS`) ou pelo pedido. Sem argumento, use **servico**.
 
+## Se você está num worktree
+
+O serviço roda sempre o código de `~/Documentos/saas/achadinho_turbo`, no ramo que estiver lá. Num worktree (`git rev-parse --git-dir` mostra um caminho com `/worktrees/`), reiniciar o serviço **não** mostra a mudança que você fez: não diga ao dono que "subiu com o código atual". Para ver o código do worktree, use o modo `simular` a partir da pasta do worktree, numa porta livre, e diga ao dono qual código está em cada porta:
+```bash
+cd "$(git rev-parse --show-toplevel)" && PORT=3799 npm run simular
+```
+
 ## Modo `servico` (padrão)
 
 1. Reinicie e espere responder:
@@ -30,7 +37,7 @@ Escolha o modo pelo argumento (`$ARGUMENTS`) ou pelo pedido. Sem argumento, use 
 
 ## Modo `simular` (dados de exemplo, sem WhatsApp, sem mexer nos dados reais)
 
-Rode em segundo plano (Bash com `run_in_background: true`), na pasta do projeto:
+Rode em segundo plano (Bash com `run_in_background: true`), na pasta do projeto (num worktree, na pasta do worktree, como acima):
 ```bash
 cd ~/Documentos/saas/achadinho_turbo && PORT=3799 npm run simular
 ```
